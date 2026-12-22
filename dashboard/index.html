@@ -19,6 +19,7 @@ main{padding:16px;max-width:1500px;margin:auto}
 .pill{font-size:11px;padding:3px 8px;border-radius:99px;background:#12291c;color:#34d399}.pill.off{background:#2a1218;color:#fb7185}.pill.boot{background:#2a2110;color:#fbbf24}
 .card .actions{display:flex;gap:6px;padding:0 12px 12px;flex-wrap:wrap}.card .actions button{flex:1;padding:8px 4px;font-size:12px;min-height:38px}
 .chk{width:22px;height:22px;accent-color:#2563eb}
+.reason{margin:0 12px 10px;padding:10px 12px;border-radius:12px;background:#2a1218;border:1px solid #fb718544;color:#fda4af;font-size:12px;line-height:1.55;word-break:break-word}
 #login{position:fixed;inset:0;display:grid;place-items:center;background:#06070b;z-index:50}
 #login .box{background:#0c0f1a;border:1px solid #ffffff1a;border-radius:20px;padding:28px;width:min(92vw,380px);display:grid;gap:12px}
 .modal{position:fixed;inset:0;background:rgba(0,0,0,.78);z-index:40;display:none;place-items:center;padding:12px}
@@ -99,7 +100,8 @@ main{padding:16px;max-width:1500px;margin:auto}
 <script>
 let phones=[],selected=new Set(),current=null,fullTimer=null;
 const $=id=>document.getElementById(id),val=id=>$(id).value.trim();
-function toast(m){const t=$('toast');t.textContent=m;t.style.display='block';setTimeout(()=>t.style.display='none',4200)}
+function toast(m){const t=$('toast');t.textContent=m;t.style.display='block';clearTimeout(t._h);t._h=setTimeout(()=>t.style.display='none',m.length>120?12000:4200)}
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))
 async function api(path,body){const r=await fetch('api'+path,{method:body?'POST':'GET',headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});
  const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||('HTTP '+r.status));return d}
 async function load(){try{const d=await api('/instances');phones=d.instances;
@@ -108,17 +110,18 @@ async function load(){try{const d=await api('/instances');phones=d.instances;
 function render(){const g=$('grid');g.innerHTML=phones.map(p=>`
  <div class="card ${selected.has(p.id)?'sel':''}" id="card${p.id}">
  <img src="api/instances/${p.id}/screen.jpg?t=${Date.now()}" onclick="openFull(${p.id})" onerror="this.style.opacity=.25" alt="">
- <div class="meta"><div class="row"><b>${p.name}</b><input class="chk" type="checkbox" ${selected.has(p.id)?'checked':''} onchange="toggleSel(${p.id},this.checked)"></div>
- <div class="row"><span class="muted">${p.model||p.container}</span>
- <span class="pill ${p.booted?'':(p.state==='running'?'boot':'off')}">${p.booted?'LIVE':p.state}</span></div>
- <div class="muted">ADB :${p.adb_port} · ${p.width}x${p.height}${p.proxy&&p.proxy.type!=='none'?' · proxy '+p.proxy.type:''}</div></div>
+ <div class="meta"><div class="row"><b>${esc(p.name)}</b><input class="chk" type="checkbox" ${selected.has(p.id)?'checked':''} onchange="toggleSel(${p.id},this.checked)"></div>
+ <div class="row"><span class="muted">${esc(p.model||p.container)}</span>
+ <span class="pill ${p.booted?'':(p.state==='running'?'boot':'off')}">${p.booted?'LIVE':(p.state==='missing'?'NOT CREATED':esc(p.state))}</span></div>
+ <div class="muted">ADB :${p.adb_port} · ${p.width}x${p.height}${p.proxy&&p.proxy.type!=='none'?' · proxy '+esc(p.proxy.type):''}</div></div>
+ ${p.state==='missing'&&p.reason?`<div class="reason"><b>Phone kyu nahi bana:</b> ${esc(p.reason)}</div>`:''}
  <div class="actions"><button onclick="openFull(${p.id})">Control</button>
- <button onclick="quick(${p.id},'${p.state==='running'?'stop':'start'}')">${p.state==='running'?'Stop':'Start'}</button>
+ <button onclick="quick(${p.id},'${p.state==='running'?'stop':'start'}')">${p.state==='running'?'Stop':(p.state==='missing'?'Create + Start':'Start')}</button>
  <button onclick="quick(${p.id},'restart')">Restart</button></div></div>`).join('');
  $('selCount').textContent=selected.size+' selected'}
 function toggleSel(id,on){on?selected.add(id):selected.delete(id);render()}
 function selectAll(on){selected=on?new Set(phones.map(p=>p.id)):new Set();render()}
-async function quick(id,a){try{toast(a+'…');await api(`/instances/${id}/${a}`,{});setTimeout(load,1500)}catch(e){toast(e.message)}}
+async function quick(id,a){try{toast(a==='start'?'Phone create/start try ho raha hai…':a+'…');const d=await api(`/instances/${id}/${a}`,{});toast(d.message||a+' done');setTimeout(load,1500)}catch(e){toast(e.message);load()}}
 function targets(){const ids=[...selected];if(current&&!ids.includes(current))ids.push(current);return ids}
 async function broadcast(a){const ids=[...selected];if(!ids.length)return toast('Pehle phones tick karo');
  try{await api('/control',{ids,...a});toast('Sent to '+ids.length+' phones')}catch(e){toast(e.message)}}

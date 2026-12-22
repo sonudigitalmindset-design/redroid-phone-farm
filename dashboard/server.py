@@ -14,8 +14,13 @@ IMAGE = os.environ.get("PHONES_IMAGE", "redroid/redroid:13.0.0_mindthegapps")
 MAX_PHONES = int(os.environ.get("PHONES_MAX", "10"))
 PHONE_CPUS = os.environ.get("PHONES_CPUS", "2")
 PHONE_MEM = os.environ.get("PHONES_MEM", "5g")
-LOCK = threading.Lock()
+DATA_BASE = os.environ.get("PHONES_DATA_BASE", "/opt/redroid/phones")
+# Codespaces docker-in-docker: socket user-writable hai, sudo ki zaroorat nahi.
+# Server par socket root-only hai, wahan sudo lagta hai.
+DOCKER = ["docker"] if os.access("/var/run/docker.sock", os.W_OK) else ["sudo", "docker"]
+LOCK = threading.RLock()
 screen_cache = {}
+DOCKER_ERROR = ""
 
 def run(cmd, timeout=30):
     try:
@@ -51,12 +56,86 @@ def adb_shell(inst, cmd, timeout=30):
     return adb(inst, "shell", cmd, timeout=timeout)
 
 def docker_status():
-    rc, out, _ = run(["sudo", "docker", "ps", "-a", "--format", "{{.Names}}|{{.State}}|{{.Status}}"])
+    global DOCKER_ERROR
+    rc, out, err = run([*DOCKER, "ps", "-a", "--format", "{{.Names}}|{{.State}}|{{.Status}}"])
+    DOCKER_ERROR = "" if rc == 0 else (err.strip()[-300:] or "docker ps failed")
     d = {}
     for line in out.decode(errors="ignore").splitlines():
         p = line.split("|")
         if len(p) >= 3: d[p[0]] = {"state": p[1], "status": p[2]}
     return d
+
+def binder_present():
+    return os.path.exists("/dev/binder") or os.path.exists("/dev/binderfs/binder")
+
+def host_status():
+    """codespace-start.sh likhta hai; dashboard 'missing' ki wajah dikhata hai."""
+    try: return json.load(open(os.path.join(BASE, "host-status.json")))
+    except Exception: return {}
+
+def ensure_binder():
+    """Binder laane ki poori koshish: binderfs mount, kmod install, modprobe.
+    Returns (ok, reason). Codespace me host kernel GitHub ka hai — module
+    load nahi hoga, reason me wahi sach likha milega."""
+    if binder_present(): return True, ""
+    # binderfs built into host kernel?
+    try: fs = open("/proc/filesystems").read()
+    except Exception: fs = ""
+    if re.search(r"\bbinder\b", fs):
+        run(["sudo", "mkdir", "-p", "/dev/binderfs"])
+        run(["sudo", "mount", "-t", "binder", "binder", "/dev/binderfs"])
+        if binder_present(): return True, ""
+    # modprobe missing? kmod install karo
+    rc, _, _ = run(["sh", "-c", "command -v modprobe"])
+    if rc != 0:
+        run(["sudo", "apt-get", "update", "-qq"], timeout=180)
+        run(["sudo", "env", "DEBIAN_FRONTEND=noninteractive",
+             "apt-get", "install", "-y", "-qq", "kmod"], timeout=180)
+    rc, out, err = run(["sudo", "modprobe", "binder_linux",
+                        "devices=binder,hwbinder,vndbinder"], timeout=60)
+    if binder_present(): return True, ""
+    if re.search(r"\bbinder\b", fs):
+        run(["sudo", "mkdir", "-p", "/dev/binderfs"])
+        run(["sudo", "mount", "-t", "binder", "binder", "/dev/binderfs"])
+        if binder_present(): return True, ""
+    detail = (err or out.decode(errors="ignore")).strip()[-300:]
+    return False, ("Binder kernel driver missing hai — Android boot nahi ho sakta. "
+                   f"modprobe error: {detail or 'module not found'}. "
+                   "Codespace GitHub ke shared host kernel par chalta hai, usme "
+                   "binder nahi hai aur container se kernel module load nahi hota. "
+                   "Phone chalane ke liye apne Ubuntu server par install.sh chalao.")
+
+def ensure_phone(inst):
+    """Container missing ho to create karo (binder + image + docker run),
+    ho to start karo. Returns (ok, error_detail)."""
+    ds = docker_status()
+    if DOCKER_ERROR:
+        return False, f"Docker nahi chal raha: {DOCKER_ERROR}"
+    if inst["container"] in ds:
+        if ds[inst["container"]]["state"] == "running": return True, ""
+        rc, out, err = run([*DOCKER, "start", inst["container"]], timeout=60)
+        return rc == 0, "" if rc == 0 else (err.strip()[-400:] or "docker start failed")
+    ok, reason = ensure_binder()
+    if not ok: return False, reason
+    rc, _, _ = run([*DOCKER, "image", "inspect", IMAGE])
+    if rc != 0:
+        rc, out, err = run([*DOCKER, "pull", IMAGE], timeout=900)
+        if rc != 0: return False, "Image pull fail: " + err.strip()[-400:]
+    try: os.makedirs(inst["data"], exist_ok=True)
+    except Exception: run(["sudo", "mkdir", "-p", inst["data"]])
+    ident = ensure_identity(inst)
+    rc, out, err = run([*DOCKER, "run", "-d", "--privileged", "--restart", "unless-stopped",
+        "--cpus", PHONE_CPUS, "--memory", PHONE_MEM, "--shm-size", "1g",
+        "--name", inst["container"], "-v", f"{inst['data']}:/data",
+        "-p", f"127.0.0.1:{inst['adb_port']}:5555", IMAGE,
+        f"androidboot.redroid_width={inst['width']}", f"androidboot.redroid_height={inst['height']}",
+        f"androidboot.redroid_dpi={inst['dpi']}", "androidboot.redroid_gpu_mode=guest",
+        "androidboot.hardware=panther", "androidboot.bootloader=slider-1.2-9894658",
+        f"androidboot.serialno={ident['serial']}"], timeout=180)
+    if rc != 0:
+        return False, "Container create fail: " + (err.strip()[-500:] or out.decode(errors="ignore")[-300:])
+    threading.Thread(target=lambda: wait_boot(inst) and deep_apply(inst), daemon=True).start()
+    return True, ""
 
 def mem_available_mb():
     for line in open("/proc/meminfo"):
@@ -68,6 +147,20 @@ def enrich(inst, ds):
     i = dict(inst)
     st = ds.get(inst["container"], {"state": "missing", "status": "not created"})
     i["state"] = st["state"]; i["status"] = st["status"]; i["booted"] = False; i["model"] = ""
+    i["reason"] = ""
+    if st["state"] == "missing":
+        if DOCKER_ERROR:
+            i["reason"] = f"Docker nahi chal raha: {DOCKER_ERROR}"
+        elif inst.get("last_error"):
+            i["reason"] = inst["last_error"]
+        elif not binder_present():
+            hs = host_status()
+            i["reason"] = hs.get("reason") or (
+                "Binder kernel driver missing hai — is host par Android boot nahi "
+                "ho sakta (Codespace me ye GitHub ki limit hai). Start dabane par "
+                "dobara try hoga aur pura error dikhega.")
+        else:
+            i["reason"] = "Container abhi bana nahi hai — Start dabao, ban jayega."
     if st["state"] == "running":
         rc, out, _ = adb_shell(inst, "getprop sys.boot_completed; getprop ro.product.model", timeout=6)
         lines = out.decode(errors="ignore").strip().splitlines()
@@ -85,11 +178,16 @@ def create_instance(name, width, height, dpi):
         port = 5555 + nid - 1
         while any(x["adb_port"] == port for x in s["instances"]): port += 1
         inst = {"id": nid, "name": name or f"Phone {nid}", "container": f"redroid-phone-{nid}",
-                "adb_port": port, "data": f"/opt/redroid/phones/{nid}/data",
+                "adb_port": port, "data": os.path.join(DATA_BASE, str(nid), "data"),
                 "width": width, "height": height, "dpi": dpi, "profile": {}, "proxy": {"type": "none"}}
-        run(["sudo", "mkdir", "-p", inst["data"]])
+        ok, reason = ensure_binder()
+        if not ok:
+            s["next_id"] -= 1
+            return None, reason
+        try: os.makedirs(inst["data"], exist_ok=True)
+        except Exception: run(["sudo", "mkdir", "-p", inst["data"]])
         ident = ensure_identity(inst)
-        rc, out, err = run(["sudo", "docker", "run", "-d", "--privileged", "--restart", "unless-stopped",
+        rc, out, err = run([*DOCKER, "run", "-d", "--privileged", "--restart", "unless-stopped",
             "--cpus", PHONE_CPUS, "--memory", PHONE_MEM, "--shm-size", "1g",
             "--name", inst["container"], "-v", f"{inst['data']}:/data",
             "-p", f"127.0.0.1:{port}:5555", IMAGE,
@@ -203,14 +301,14 @@ def write_build_props(inst, props):
     lines = "".join(f"{k}={v}\n" for k, v in props.items())
     tmp = f"/tmp/phones-props-{inst['id']}.txt"
     open(tmp, "w").write(lines)
-    rc, out, err = run(["sudo", "docker", "cp", tmp, f"{inst['container']}:/data/local/tmp/props.txt"])
+    rc, out, err = run([*DOCKER, "cp", tmp, f"{inst['container']}:/data/local/tmp/props.txt"])
     if rc != 0: return "docker cp failed: " + err[-300:]
     files = " ".join(BUILD_PROP_FILES)
     script = (
         "while IFS= read -r line; do k=${line%%=*}; "
         f"for f in {files}; do [ -f $f ] && sed -i \"/^$k=/d\" $f; done; done < /data/local/tmp/props.txt; "
         f"for f in {files}; do [ -f $f ] && cat /data/local/tmp/props.txt >> $f; done; echo done")
-    rc, out, err = run(["sudo", "docker", "exec", inst["container"], "sh", "-c", script], timeout=60)
+    rc, out, err = run([*DOCKER, "exec", inst["container"], "sh", "-c", script], timeout=60)
     return None if rc == 0 else "build.prop edit failed: " + err[-300:]
 
 def apply_runtime(inst):
@@ -230,7 +328,7 @@ def apply_runtime(inst):
     ]
     adb_shell(inst, "; ".join(cmds), timeout=20)
     # MAC on eth0 via container netns (host side, persists only until restart)
-    rc, out, _ = run(["sudo", "docker", "inspect", "-f", "{{.State.Pid}}", inst["container"]])
+    rc, out, _ = run([*DOCKER, "inspect", "-f", "{{.State.Pid}}", inst["container"]])
     pid = out.decode().strip()
     if pid and pid != "0":
         run(["sudo", "nsenter", "-t", pid, "-n", "ip", "link", "set", "dev", "eth0", "down"])
@@ -251,7 +349,7 @@ def deep_apply(inst, restart=True):
     err = write_build_props(inst, deep_props(inst, p))
     if err: return err
     if restart:
-        run(["sudo", "docker", "restart", inst["container"]], timeout=90)
+        run([*DOCKER, "restart", inst["container"]], timeout=90)
         if not wait_boot(inst): return "profile written but phone did not boot in time"
     apply_runtime(inst)
     return "deep Pixel 7 identity applied (model/brand/fingerprint/serial/MAC/Android ID/timezone), animations off"
@@ -271,7 +369,7 @@ def apply_profile(inst, p):
         script = ("for f in /system/build.prop /vendor/build.prop; do "
                   "grep -v -E '^(" + "|".join(re.escape(k) for k in props) + ")=' $f > /tmp/bp && cat /tmp/bp > $f; "
                   f"printf %s {shlex.quote(lines)} >> $f; done; echo done")
-        rc, out, err = run(["sudo", "docker", "exec", inst["container"], "sh", "-c", script])
+        rc, out, err = run([*DOCKER, "exec", inst["container"], "sh", "-c", script])
         if rc != 0: return "build.prop edit failed: " + err[-300:]
     inst["profile"] = p
     with LOCK: save_state(STATE_DATA)
@@ -300,7 +398,7 @@ def redsocks_port(inst): return 18000 + inst["id"]
 
 def stop_redsocks(inst):
     run(["sudo", "pkill", "-f", f"redsocks-{inst['id']}.conf"])
-    rc, out, _ = run(["sudo", "docker", "inspect", "-f", "{{.State.Pid}}", inst["container"]])
+    rc, out, _ = run([*DOCKER, "inspect", "-f", "{{.State.Pid}}", inst["container"]])
     pid = out.decode().strip()
     if pid and pid != "0":
         run(["sudo", "nsenter", "-t", pid, "-n", "iptables", "-t", "nat", "-F", "OUTPUT"])
@@ -317,7 +415,7 @@ redsocks {{ local_ip = 172.17.0.1; local_port = {rp}; ip = {host}; port = {port}
     p = subprocess.run(["sudo", "tee", path], input=conf.encode(), capture_output=True)
     rc, out, err = run(["sudo", "redsocks", "-c", path])
     if rc != 0: return "redsocks start failed: " + err[-300:]
-    rc, out, _ = run(["sudo", "docker", "inspect", "-f", "{{.State.Pid}}", inst["container"]])
+    rc, out, _ = run([*DOCKER, "inspect", "-f", "{{.State.Pid}}", inst["container"]])
     pid = out.decode().strip()
     if not pid or pid == "0": return "phone not running"
     # DNAT container TCP (80/443/all) to redsocks on docker gateway; skip proxy host itself
@@ -429,20 +527,32 @@ class H(BaseHTTPRequestHandler):
             if not inst: return self.send_json({"error": "not found"}, 404)
             if act == "start":
                 if mem_available_mb() < 2000: return self.send_json({"error": "RAM guard: not enough free RAM"}, 400)
-                rc, out, err = run(["sudo", "docker", "start", inst["container"]], timeout=60)
+                # Missing container = yahin create karo (binder/image/docker run),
+                # fail ho to pura error detail UI ko do, silent 'missing' nahi.
+                ok, detail = ensure_phone(inst)
+                inst["last_error"] = "" if ok else detail
+                with LOCK: save_state(STATE_DATA)
+                if not ok: return self.send_json({"ok": False, "error": detail}, 400)
                 threading.Thread(target=lambda: wait_boot(inst) and apply_runtime(inst), daemon=True).start()
+                return self.send_json({"ok": True, "message": "Phone start ho raha hai, boot me 1-2 minute lagenge"})
             elif act == "stop":
                 stop_redsocks(inst)
-                rc, out, err = run(["sudo", "docker", "stop", inst["container"]], timeout=60)
+                rc, out, err = run([*DOCKER, "stop", inst["container"]], timeout=60)
             elif act == "restart":
-                rc, out, err = run(["sudo", "docker", "restart", inst["container"]], timeout=90)
+                if inst["container"] not in docker_status():
+                    ok, detail = ensure_phone(inst)
+                    inst["last_error"] = "" if ok else detail
+                    with LOCK: save_state(STATE_DATA)
+                    if not ok: return self.send_json({"ok": False, "error": detail}, 400)
+                    return self.send_json({"ok": True, "message": "Phone create karke start kar diya, boot me 1-2 minute"})
+                rc, out, err = run([*DOCKER, "restart", inst["container"]], timeout=90)
                 threading.Thread(target=lambda: wait_boot(inst) and apply_runtime(inst), daemon=True).start()
                 if inst.get("proxy", {}).get("type") == "socks5":
                     threading.Timer(25, lambda: apply_proxy(inst, inst["proxy"])).start()
             elif act == "delete":
                 if inst["id"] == 1: return self.send_json({"error": "Phone 1 is the original, delete blocked"}, 400)
                 stop_redsocks(inst)
-                rc, out, err = run(["sudo", "docker", "rm", "-f", inst["container"]], timeout=60)
+                rc, out, err = run([*DOCKER, "rm", "-f", inst["container"]], timeout=60)
                 if b.get("wipe"): run(["sudo", "rm", "-rf", os.path.dirname(inst["data"])])
                 with LOCK:
                     STATE_DATA["instances"] = [x for x in STATE_DATA["instances"] if x["id"] != inst["id"]]

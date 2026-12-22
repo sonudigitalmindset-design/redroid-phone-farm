@@ -16,8 +16,20 @@ into it**. On a normal Codespace binder is absent, so:
   Codespaces also doesn't provide
 
 `codespace-start.sh` checks binder first and prints this clearly instead of
-failing mysteriously. If GitHub ever ships binder on the host, the same
-script will detect it and boot the phone automatically.
+failing mysteriously. It installs `kmod` if `modprobe` is missing, tries
+`modprobe binder_linux devices=binder,hwbinder,vndbinder`, tries mounting
+binderfs, and writes the exact failure reason to
+`.phones-state/host-status.json`. The dashboard card then shows **NOT
+CREATED** with that reason (not a silent "missing"), and its **Create +
+Start** button retries the whole creation (binder → image pull → privileged
+`docker run`) and shows the full error if it still fails. If GitHub ever
+ships binder on the host, the same script/button will detect it and boot
+the phone automatically.
+
+> ⚠️ Open the Codespace from **this repo** (so its `.devcontainer` with
+> docker-in-docker + privileged mode is used). Running `install.sh` inside
+> some other repo's Codespace will not have kmod/docker setup and binder
+> will still be absent — that path is for real Ubuntu servers only.
 
 **Where it fully works:** your own Ubuntu server — `sudo bash install.sh`
 (Ubuntu generic kernels include `binder_linux`; that path is tested, with
