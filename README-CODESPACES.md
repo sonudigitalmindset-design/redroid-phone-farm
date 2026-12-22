@@ -3,17 +3,28 @@
 Try the dashboard in a Codespace. Read the blocker first — it decides
 whether Android itself can boot there.
 
-## ⚠️ The honest blocker: binder
+## How Android boots here: KVM emulator fallback
 
 ReDroid Android needs the **binder** kernel driver on the host kernel
 (`binder_linux` module / binderfs). A Codespace is a container on GitHub's
 shared host: you don't own that kernel and **cannot load kernel modules
-into it**. On a normal Codespace binder is absent, so:
+into it**, and binder is absent there.
 
-- ✅ Dashboard UI runs and is reachable on forwarded port **8080**
-- ❌ Android phone will **not boot** (creating one fails at boot)
-- ❌ No fallback: the Android SDK emulator needs `/dev/kvm`, which
-  Codespaces also doesn't provide
+**But Codespaces do expose `/dev/kvm`** (verified 22 Dec 2026: kernel
+`6.8.0-1073-azure`, 4 core / 15 GB, docker present, `/dev/kvm` present).
+So the starter picks a backend automatically:
+
+- binder present → **ReDroid** (fast, root, deep identity)
+- binder absent + `/dev/kvm` present → **Google Android emulator**
+  (`budtmo/docker-android:emulator_13.0`, Galaxy S10 profile) with KVM
+  acceleration, `--device /dev/kvm`, ADB on 5555 — dashboard screen/control
+  works exactly the same, plus optional noVNC screen on port 6080
+- neither → clear blocker message, dashboard UI only
+
+Honest emulator expectations: first run pulls a ~2-3 GB image (**5-10
+min**), boot takes **2-5 min**, and it is slower than ReDroid. Deep device
+identity and root features are ReDroid-only. Phone data may not survive
+Codespace deletion.
 
 `codespace-start.sh` checks binder first and prints this clearly instead of
 failing mysteriously. It installs `kmod` if `modprobe` is missing, tries
@@ -50,8 +61,10 @@ GApps + deep Pixel 7 identity + root).
    Start time par puchega: kitne phone, kitne CPU core, kitni RAM GB me
    (Enter = default 1 / 2 / 4). Env `PHONES_MAX`/`PHONES_CPUS`/`PHONES_MEM`
    set ho ya `PHONES_NONINTERACTIVE=1` ho to prompt nahi aayega.
-   It reports kernel/docker/binder status, starts the phone **only if
-   binder exists**, and starts the dashboard on port 8080.
+   It reports kernel/docker/binder/kvm status, starts the phone (ReDroid
+   if binder exists, otherwise the KVM emulator), and starts the
+   dashboard on port 8080. First emulator run: image download 5-10 min,
+   boot 2-5 min — dashboard screen appears when boot finishes.
 5. Open the **Ports** tab → port **8080** → globe icon. That's the
    dashboard. Keep visibility **Private** — with no token, anyone holding
    the link controls the phone.
@@ -68,6 +81,9 @@ secrets / terminal env before starting:
 | `PHONES_MAX` | `1` | Max phones (Codespace RAM is small) |
 | `PHONES_CPUS` / `PHONES_MEM` | `2` / `4g` | Per-phone limits |
 | `PHONES_IMAGE` | `redroid/redroid:13.0.0-latest` | Plain Android from Docker Hub |
+| `PHONES_BACKEND` | `auto` | `auto` / `redroid` / `emulator` |
+| `PHONES_EMU_IMAGE` | `budtmo/docker-android:emulator_13.0` | KVM emulator image |
+| `PHONES_EMU_DEVICE` | `Samsung Galaxy S10` | Emulator device profile |
 | `PHONES_TOKEN` | empty | Set as a Codespaces secret to lock the dashboard |
 
 Notes:

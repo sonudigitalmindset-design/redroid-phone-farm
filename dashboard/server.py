@@ -11,6 +11,14 @@ BIND = os.environ.get("PHONES_BIND", "127.0.0.1")
 BASE = os.environ.get("PHONES_BASE", "/opt/redroid-dashboard")
 STATE = os.path.join(BASE, "state.json")
 IMAGE = os.environ.get("PHONES_IMAGE", "redroid/redroid:13.0.0_mindthegapps")
+# Backend: auto (binder hai to ReDroid, nahi to /dev/kvm hai to emulator),
+# ya force: PHONES_BACKEND=redroid|emulator. Codespaces me binder nahi hota
+# lekin /dev/kvm milta hai — wahan Google emulator (budtmo/docker-android)
+# KVM acceleration se boot hota hai, ADB port wahi rehta hai, isliye screen/
+# control API bilkul same chalti hai.
+BACKEND = os.environ.get("PHONES_BACKEND", "auto")
+EMU_IMAGE = os.environ.get("PHONES_EMU_IMAGE", "budtmo/docker-android:emulator_13.0")
+EMU_DEVICE = os.environ.get("PHONES_EMU_DEVICE", "Samsung Galaxy S10")
 MAX_PHONES = int(os.environ.get("PHONES_MAX", "10"))
 PHONE_CPUS = os.environ.get("PHONES_CPUS", "2")
 PHONE_MEM = os.environ.get("PHONES_MEM", "5g")
@@ -68,6 +76,17 @@ def docker_status():
 def binder_present():
     return os.path.exists("/dev/binder") or os.path.exists("/dev/binderfs/binder")
 
+def kvm_present():
+    return os.path.exists("/dev/kvm")
+
+def backend_for(inst):
+    """Is phone ka backend: state me saved, warna host dekh kar decide."""
+    b = inst.get("backend") or BACKEND
+    if b in ("redroid", "emulator"): return b
+    if binder_present(): return "redroid"
+    if kvm_present(): return "emulator"
+    return "redroid"  # dono nahi: ensure_binder sach wala error dega
+
 def host_status():
     """codespace-start.sh likhta hai; dashboard 'missing' ki wajah dikhata hai."""
     try: return json.load(open(os.path.join(BASE, "host-status.json")))
@@ -105,6 +124,32 @@ def ensure_binder():
                    "binder nahi hai aur container se kernel module load nahi hota. "
                    "Phone chalane ke liye apne Ubuntu server par install.sh chalao.")
 
+def run_emulator(inst):
+    """KVM emulator container banao (Codespaces fallback). ADB port wahi,
+    isliye dashboard screen/control bina badle chalta hai. Pehli baar image
+    pull bada hai (~2-3 GB, 5-10 min), boot 2-5 min KVM par."""
+    if not kvm_present():
+        return False, ("/dev/kvm nahi hai is host par — emulator fallback bhi "
+                       "nahi chalega. Apne Ubuntu server par install.sh chalao.")
+    rc, _, _ = run([*DOCKER, "image", "inspect", EMU_IMAGE])
+    if rc != 0:
+        rc, out, err = run([*DOCKER, "pull", EMU_IMAGE], timeout=1800)
+        if rc != 0: return False, "Emulator image pull fail: " + err.strip()[-400:]
+    vnc_port = 6080 + inst["id"] - 1
+    rc, out, err = run([*DOCKER, "run", "-d", "--privileged",
+        "--device", "/dev/kvm", "--restart", "unless-stopped",
+        "--cpus", PHONE_CPUS, "--memory", PHONE_MEM,
+        "--name", inst["container"],
+        "-e", f"EMULATOR_DEVICE={EMU_DEVICE}", "-e", "WEB_VNC=true",
+        "-p", f"127.0.0.1:{inst['adb_port']}:5555",
+        "-p", f"127.0.0.1:{vnc_port}:6080", EMU_IMAGE], timeout=180)
+    if rc != 0:
+        return False, "Emulator container create fail: " + (err.strip()[-500:] or out.decode(errors="ignore")[-300:])
+    inst["backend"] = "emulator"
+    with LOCK: save_state(STATE_DATA)
+    threading.Thread(target=lambda: wait_boot(inst, 420) and apply_runtime(inst), daemon=True).start()
+    return True, ""
+
 def ensure_phone(inst):
     """Container missing ho to create karo (binder + image + docker run),
     ho to start karo. Returns (ok, error_detail)."""
@@ -115,6 +160,8 @@ def ensure_phone(inst):
         if ds[inst["container"]]["state"] == "running": return True, ""
         rc, out, err = run([*DOCKER, "start", inst["container"]], timeout=60)
         return rc == 0, "" if rc == 0 else (err.strip()[-400:] or "docker start failed")
+    if backend_for(inst) == "emulator":
+        return run_emulator(inst)
     ok, reason = ensure_binder()
     if not ok: return False, reason
     rc, _, _ = run([*DOCKER, "image", "inspect", IMAGE])
@@ -147,12 +194,16 @@ def enrich(inst, ds):
     i = dict(inst)
     st = ds.get(inst["container"], {"state": "missing", "status": "not created"})
     i["state"] = st["state"]; i["status"] = st["status"]; i["booted"] = False; i["model"] = ""
+    i["backend"] = backend_for(inst)
     i["reason"] = ""
     if st["state"] == "missing":
         if DOCKER_ERROR:
             i["reason"] = f"Docker nahi chal raha: {DOCKER_ERROR}"
         elif inst.get("last_error"):
             i["reason"] = inst["last_error"]
+        elif i["backend"] == "emulator":
+            i["reason"] = ("Emulator phone abhi bana nahi hai — Create + Start dabao. "
+                           "Pehli baar image download 5-10 min, boot 2-5 min lagega.")
         elif not binder_present():
             hs = host_status()
             i["reason"] = hs.get("reason") or (
@@ -180,6 +231,18 @@ def create_instance(name, width, height, dpi):
         inst = {"id": nid, "name": name or f"Phone {nid}", "container": f"redroid-phone-{nid}",
                 "adb_port": port, "data": os.path.join(DATA_BASE, str(nid), "data"),
                 "width": width, "height": height, "dpi": dpi, "profile": {}, "proxy": {"type": "none"}}
+        if backend_for(inst) == "emulator":
+            # Emulator screen device profile se aati hai (Galaxy S10 1440x3040);
+            # tap mapping ke liye asal size boot ke baad wm size se lena hoga,
+            # abhi ke liye S10 size rakho taaki tap sahi jagah lage.
+            inst["width"], inst["height"] = 1440, 3040
+            s["instances"].append(inst); save_state(s)
+            ok, reason = run_emulator(inst)
+            if not ok:
+                s["instances"] = [x for x in s["instances"] if x["id"] != nid]
+                s["next_id"] -= 1; save_state(s)
+                return None, reason
+            return inst, None
         ok, reason = ensure_binder()
         if not ok:
             s["next_id"] -= 1
@@ -344,7 +407,12 @@ def wait_boot(inst, timeout_s=120):
     return False
 
 def deep_apply(inst, restart=True):
-    """Full deep identity: build.prop files + runtime settings + restart."""
+    """Full deep identity: build.prop files + runtime settings + restart.
+    Emulator par build.prop edit nahi hota (system image read-only, docker cp
+    wala rasta ReDroid ke liye hai) — wahan sirf runtime settings lagti hain."""
+    if backend_for(inst) == "emulator":
+        apply_runtime(inst)
+        return "emulator phone: runtime settings applied (deep identity sirf ReDroid par)"
     p = ensure_identity(inst)
     err = write_build_props(inst, deep_props(inst, p))
     if err: return err
@@ -533,8 +601,9 @@ class H(BaseHTTPRequestHandler):
                 inst["last_error"] = "" if ok else detail
                 with LOCK: save_state(STATE_DATA)
                 if not ok: return self.send_json({"ok": False, "error": detail}, 400)
-                threading.Thread(target=lambda: wait_boot(inst) and apply_runtime(inst), daemon=True).start()
-                return self.send_json({"ok": True, "message": "Phone start ho raha hai, boot me 1-2 minute lagenge"})
+                threading.Thread(target=lambda: wait_boot(inst, 420) and apply_runtime(inst), daemon=True).start()
+                mins = "2-5 minute (emulator, pehli baar image download alag)" if backend_for(inst) == "emulator" else "1-2 minute"
+                return self.send_json({"ok": True, "message": f"Phone start ho raha hai, boot me {mins} lagenge"})
             elif act == "stop":
                 stop_redsocks(inst)
                 rc, out, err = run([*DOCKER, "stop", inst["container"]], timeout=60)

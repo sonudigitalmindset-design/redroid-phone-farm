@@ -3,12 +3,15 @@
 # Usage:  bash codespace-start.sh            # check + start phone (if possible) + dashboard on :8080
 #         bash codespace-start.sh --check-only
 #
-# HONEST BLOCKER, up front: ReDroid needs the Android "binder" kernel driver
-# on the HOST kernel. A Codespace is a container on GitHub's shared host —
-# you do not own that kernel and cannot load modules into it. If binder is
-# absent (the usual case on Codespaces), Android CANNOT boot here, no matter
-# what Docker flags we pass. This script detects that and says so plainly
-# instead of pretending. The dashboard still starts so you can see the UI.
+# HOW IT WORKS: ReDroid needs the Android "binder" kernel driver on the HOST
+# kernel. A Codespace is a container on GitHub's shared host — you do not own
+# that kernel and cannot load modules into it, and binder is absent there.
+# BUT Codespaces DO expose /dev/kvm (verified 22 Dec 2026, kernel
+# 6.8.0-1073-azure, 4 core / 15 GB). So: binder hai to ReDroid, binder nahi
+# lekin /dev/kvm hai to Google Android emulator (budtmo/docker-android)
+# KVM acceleration ke saath — ADB port wahi 5555, dashboard screen/control
+# bilkul same. Emulator pehli baar image pull ~2-3 GB (5-10 min), boot
+# 2-5 min. Dono na ho to script saaf blocker batata hai.
 set -uo pipefail
 cd "$(dirname "$0")"
 
@@ -20,6 +23,11 @@ export PHONES_PORT="${PHONES_PORT:-8080}"
 # Plain ReDroid from Docker Hub. The GApps image is a local build and is not
 # on Docker Hub, so it cannot be pulled inside a fresh Codespace.
 export PHONES_IMAGE="${PHONES_IMAGE:-redroid/redroid:13.0.0-latest}"
+# KVM emulator fallback (binder na ho tab). PHONES_BACKEND=emulator force
+# kar sakte ho, =redroid force ReDroid, default auto.
+export PHONES_BACKEND="${PHONES_BACKEND:-auto}"
+export PHONES_EMU_IMAGE="${PHONES_EMU_IMAGE:-budtmo/docker-android:emulator_13.0}"
+export PHONES_EMU_DEVICE="${PHONES_EMU_DEVICE:-Samsung Galaxy S10}"
 export PHONES_BASE="${PHONES_BASE:-$PWD/.phones-state}"
 export PHONES_DATA_BASE="${PHONES_DATA_BASE:-$PWD/data/phones}"
 # Optional: set PHONES_TOKEN in Codespaces secrets to lock the dashboard.
@@ -124,11 +132,13 @@ check_binder() {
   fi
   return 1
 }
+MODE="none"   # redroid | emulator | none — neeche decide hota hai
 write_host_status() { # dashboard padhta hai taaki 'missing' ki wajah dikhe
   mkdir -p "$PHONES_BASE"
-  python3 - "$PHONES_BASE/host-status.json" "$binder_ok" "$BINDER_REASON" <<'PYEOF' 2>/dev/null || true
-import json, platform, sys
+  python3 - "$PHONES_BASE/host-status.json" "$binder_ok" "$BINDER_REASON" "$MODE" <<'PYEOF' 2>/dev/null || true
+import json, os, platform, sys
 json.dump({"binder_ok": sys.argv[2] == "1", "reason": sys.argv[3],
+           "backend": sys.argv[4], "kvm": os.path.exists("/dev/kvm"),
            "kernel": platform.release()}, open(sys.argv[1], "w"))
 PYEOF
 }
@@ -152,29 +162,47 @@ echo "ram    : $(free -h | awk '/^Mem:/{print $2" total, "$7" available"}')"
 
 if check_binder; then
   binder_ok=1
-  echo "binder : OK — Android can boot here"
+  echo "binder : OK — ReDroid Android can boot here"
 else
-  echo "binder : MISSING"
+  echo "binder : MISSING (Codespace me expected hai)"
+fi
+
+# Backend decide karo: binder -> ReDroid, warna /dev/kvm -> emulator.
+if [ "$PHONES_BACKEND" = "emulator" ]; then
+  MODE="emulator"
+elif [ "$PHONES_BACKEND" = "redroid" ]; then
+  MODE="redroid"
+elif [ "$binder_ok" = 1 ]; then
+  MODE="redroid"
+elif [ -e /dev/kvm ]; then
+  MODE="emulator"
+else
+  MODE="none"
+fi
+echo "backend: $MODE"
+
+if [ "$MODE" = "emulator" ]; then
+  cat <<'EOF'
+
+  ============================================================
+  KVM EMULATOR MODE: binder nahi hai, lekin /dev/kvm hai —
+  Google Android emulator KVM acceleration se chalega.
+  Pehli baar image download ~2-3 GB (5-10 min), phir boot
+  2-5 min. Dashboard screen/control same rahega (ADB 5555).
+  Emulator ReDroid se slow hota hai aur deep device identity /
+  root wale feature isme nahi hain — wo server wale ReDroid par
+  hi milenge. Codespace band karne par phone data ja sakta hai.
+  ============================================================
+EOF
+elif [ "$MODE" = "none" ]; then
   echo "reason : $BINDER_REASON"
   cat <<'EOF'
 
   ============================================================
-  BLOCKER: binder kernel driver not available in this Codespace.
-  ReDroid (and Waydroid) Android CANNOT boot without it, and a
-  Codespace cannot load kernel modules into GitHub's host kernel.
-  This is a platform limit, not a bug in this package.
-
-  What still works here:
-    - The dashboard UI starts (port 8080) so you can inspect it.
-    - Creating a phone will fail at Android boot — expected here.
-
-  Where Android DOES boot:
-    - Your own Ubuntu server (Oracle/any VPS): sudo bash install.sh
-      Ubuntu generic kernels ship binder_linux; that path is tested.
-    - A local Linux PC/VM where you control the kernel.
-
-  No fallback emulator is bundled: the Android SDK emulator needs
-  /dev/kvm, which Codespaces also does not provide.
+  BLOCKER: na binder hai, na /dev/kvm — Android yahan boot
+  nahi ho sakta. Dashboard UI phir bhi chalega (port 8080).
+  Phone chalane ke liye apne Ubuntu server par:
+    sudo bash install.sh
   ============================================================
 EOF
 fi
@@ -182,32 +210,47 @@ fi
 write_host_status
 [ "${1:-}" = "--check-only" ] && exit 0
 
-if [ "$binder_ok" = 1 ]; then
-  echo "== phone 1 =="
+if [ "$MODE" != "none" ]; then
+  echo "== phone 1 ($MODE) =="
   mkdir -p data/phone1 .phones-state
   if ! ensure_docker; then
     BINDER_REASON="Docker daemon start nahi hua is Codespace me (docker-in-docker feature chahiye — repo ko uske apne .devcontainer se kholo). Detail: /tmp/phones-dockerd.log"
     echo "ERROR: $BINDER_REASON"; write_host_status
+  elif docker inspect redroid >/dev/null 2>&1; then
+    docker start redroid >/dev/null 2>&1 || true
+    echo "phone container already exists"
+  elif [ "$MODE" = "emulator" ]; then
+    if ! docker image inspect "$PHONES_EMU_IMAGE" >/dev/null 2>&1; then
+      echo "emulator image download ho raha hai (~2-3 GB, 5-10 min lag sakta hai)..."
+      docker pull "$PHONES_EMU_IMAGE" || { echo "ERROR: emulator image pull failed"; exit 1; }
+    fi
+    if docker run -d --privileged --device /dev/kvm --restart unless-stopped \
+      --cpus "$PHONES_CPUS" --memory "$PHONES_MEM" \
+      --name redroid \
+      -e EMULATOR_DEVICE="$PHONES_EMU_DEVICE" -e WEB_VNC=true \
+      -p 127.0.0.1:5555:5555 -p 127.0.0.1:6080:6080 \
+      "$PHONES_EMU_IMAGE"; then
+      echo "emulator phone created; boot 2-5 min — dashboard par screen aati rahegi"
+      echo "noVNC screen (optional): Ports tab me 6080 forward karke kholo"
+    else
+      BINDER_REASON="Emulator container create fail hua (docker run error upar dekho). Dashboard me Create + Start dabane par dobara try hoga aur error wahi dikhega."
+      echo "ERROR: $BINDER_REASON"; write_host_status
+    fi
   else
     if ! docker image inspect "$PHONES_IMAGE" >/dev/null 2>&1; then
       docker pull "$PHONES_IMAGE" || { echo "ERROR: image pull failed"; exit 1; }
     fi
-    if ! docker inspect redroid >/dev/null 2>&1; then
-      if docker run -d --privileged --restart unless-stopped \
-        --cpus "$PHONES_CPUS" --memory "$PHONES_MEM" --shm-size 1g \
-        --name redroid -v "$PWD/data/phone1:/data" \
-        -p 127.0.0.1:5555:5555 "$PHONES_IMAGE" \
-        androidboot.redroid_width=720 androidboot.redroid_height=1600 \
-        androidboot.redroid_dpi=320 androidboot.redroid_gpu_mode=guest \
-        androidboot.hardware=panther androidboot.bootloader=slider-1.2-9894658; then
-        echo "phone container created; first boot ~1-2 min"
-      else
-        BINDER_REASON="Phone container create fail hua (docker run error upar dekho). Dashboard me Start dabane par dobara try hoga aur error wahi dikhega."
-        echo "ERROR: $BINDER_REASON"; write_host_status
-      fi
+    if docker run -d --privileged --restart unless-stopped \
+      --cpus "$PHONES_CPUS" --memory "$PHONES_MEM" --shm-size 1g \
+      --name redroid -v "$PWD/data/phone1:/data" \
+      -p 127.0.0.1:5555:5555 "$PHONES_IMAGE" \
+      androidboot.redroid_width=720 androidboot.redroid_height=1600 \
+      androidboot.redroid_dpi=320 androidboot.redroid_gpu_mode=guest \
+      androidboot.hardware=panther androidboot.bootloader=slider-1.2-9894658; then
+      echo "phone container created; first boot ~1-2 min"
     else
-      docker start redroid >/dev/null 2>&1 || true
-      echo "phone container already exists"
+      BINDER_REASON="Phone container create fail hua (docker run error upar dekho). Dashboard me Start dabane par dobara try hoga aur error wahi dikhega."
+      echo "ERROR: $BINDER_REASON"; write_host_status
     fi
   fi
 fi
@@ -215,15 +258,34 @@ fi
 echo "== dashboard on ${PHONES_BIND}:${PHONES_PORT} =="
 mkdir -p "$PHONES_BASE"
 # Seed dashboard state so Phone 1 points at the workspace data dir.
+# Emulator screen Galaxy S10 profile ki hai (1440x3040) — tap mapping ke
+# liye width/height asal screen jitna hona chahiye.
+if [ "$MODE" = "emulator" ]; then PHONE_W=1440; PHONE_H=3040; else PHONE_W=720; PHONE_H=1600; fi
 if [ ! -f "$PHONES_BASE/state.json" ]; then
   cat > "$PHONES_BASE/state.json" <<EOF
 {"instances": [{"id": 1, "name": "Phone 1", "container": "redroid", "adb_port": 5555,
-  "data": "$PWD/data/phone1", "width": 720, "height": 1600, "dpi": 320,
-  "profile": {}, "proxy": {"type": "none"}}], "next_id": 2}
+  "data": "$PWD/data/phone1", "width": $PHONE_W, "height": $PHONE_H, "dpi": 320,
+  "backend": "$MODE", "profile": {}, "proxy": {"type": "none"}}], "next_id": 2}
 EOF
+elif [ "$MODE" = "emulator" ]; then
+  # Purana state (binder wale time ka) hai to backend/size theek kar do,
+  # warna tap aadhe coordinates par lagega.
+  python3 - "$PHONES_BASE/state.json" <<'PYEOF' 2>/dev/null || true
+import json, sys
+s = json.load(open(sys.argv[1]))
+for i in s.get("instances", []):
+    if i.get("id") == 1 and i.get("backend") != "emulator":
+        i["backend"] = "emulator"; i["width"] = 1440; i["height"] = 3040
+        i.pop("last_error", None)
+json.dump(s, open(sys.argv[1], "w"), indent=1)
+PYEOF
 fi
+export PHONES_BACKEND="$MODE"
+# Purana dashboard chal raha ho to restart karo — naya backend code/env
+# (emulator mode) usi me load hoga, warna purana 'missing' hi dikhega.
+pkill -f "dashboard/server.py" 2>/dev/null && sleep 1
 if curl -s -o /dev/null --max-time 2 "http://127.0.0.1:${PHONES_PORT}/"; then
-  echo "dashboard already running"
+  echo "dashboard already running (restart nahi ho paya)"
 else
   nohup python3 dashboard/server.py > .phones-state/dashboard.log 2>&1 &
   sleep 2

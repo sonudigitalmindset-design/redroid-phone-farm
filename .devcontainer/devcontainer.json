@@ -1,1 +1,60 @@
-{"containerEnv":{"PHONES_BIND":"0.0.0.0","PHONES_CPUS":"2","PHONES_IMAGE":"redroid/redroid:13.0.0-latest","PHONES_MAX":"1","PHONES_MEM":"4g","PHONES_PORT":"8080"},"customizations":{"vscode":{"extensions":["ms-azuretools.vscode-docker"]}},"features":{"ghcr.io/devcontainers/features/common-utils:2":{"configureZshAsDefaultShell":false,"installZsh":false},"ghcr.io/devcontainers/features/docker-in-docker:2":{"dockerDashComposeVersion":"v2","moby":true,"version":"latest"}},"forwardPorts":[8080],"hostRequirements":{"cpus":4,"memory":"8gb","storage":"32gb"},"image":"mcr.microsoft.com/devcontainers/base:ubuntu-24.04","name":"Sonu Phone Farm (ReDroid)","portsAttributes":{"8080":{"label":"Phone Farm Dashboard","onAutoForward":"notify","protocol":"http","visibility":"private"}},"postCreateCommand":"bash .devcontainer/post-create.sh","postStartCommand":"bash codespace-start.sh --check-only || true","runArgs":["--privileged","--init"]}
+{
+  "containerEnv": {
+    "PHONES_BIND": "0.0.0.0",
+    "PHONES_CPUS": "2",
+    "PHONES_IMAGE": "redroid/redroid:13.0.0-latest",
+    "PHONES_MAX": "1",
+    "PHONES_MEM": "4g",
+    "PHONES_PORT": "8080",
+    "PHONES_BACKEND": "auto"
+  },
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "ms-azuretools.vscode-docker"
+      ]
+    }
+  },
+  "features": {
+    "ghcr.io/devcontainers/features/common-utils:2": {
+      "configureZshAsDefaultShell": false,
+      "installZsh": false
+    },
+    "ghcr.io/devcontainers/features/docker-in-docker:2": {
+      "dockerDashComposeVersion": "v2",
+      "moby": true,
+      "version": "latest"
+    }
+  },
+  "forwardPorts": [
+    8080,
+    6080
+  ],
+  "hostRequirements": {
+    "cpus": 4,
+    "memory": "8gb",
+    "storage": "32gb"
+  },
+  "image": "mcr.microsoft.com/devcontainers/base:ubuntu-24.04",
+  "name": "Sonu Phone Farm (ReDroid)",
+  "portsAttributes": {
+    "8080": {
+      "label": "Phone Farm Dashboard",
+      "onAutoForward": "notify",
+      "protocol": "http",
+      "visibility": "private"
+    },
+    "6080": {
+      "label": "Phone noVNC screen",
+      "onAutoForward": "ignore",
+      "protocol": "http",
+      "visibility": "private"
+    }
+  },
+  "postCreateCommand": "bash .devcontainer/post-create.sh",
+  "postStartCommand": "bash codespace-start.sh --check-only || true",
+  "runArgs": [
+    "--privileged",
+    "--init"
+  ]
+}
