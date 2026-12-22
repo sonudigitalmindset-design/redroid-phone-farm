@@ -136,13 +136,31 @@ def run_emulator(inst):
         rc, out, err = run([*DOCKER, "pull", EMU_IMAGE], timeout=1800)
         if rc != 0: return False, "Emulator image pull fail: " + err.strip()[-400:]
     vnc_port = 6080 + inst["id"] - 1
-    rc, out, err = run([*DOCKER, "run", "-d", "--privileged",
-        "--device", "/dev/kvm", "--restart", "unless-stopped",
-        "--cpus", PHONE_CPUS, "--memory", PHONE_MEM,
-        "--name", inst["container"],
-        "-e", f"EMULATOR_DEVICE={EMU_DEVICE}", "-e", "WEB_VNC=true",
-        "-p", f"127.0.0.1:{inst['adb_port']}:5555",
-        "-p", f"127.0.0.1:{vnc_port}:6080", EMU_IMAGE], timeout=180)
+    # Codespaces docker-in-docker me docker-proxy binary missing ho sakta hai
+    # ("failed to start userland proxy ... docker-proxy: no such file") — tab
+    # -p port publish fail hota hai. Host network me ADB 5555 / noVNC 6080
+    # seedha host par bind hote hain, proxy ki zaroorat hi nahi. Host network
+    # sirf Phone 1 (adb 5555) ke liye hai; zyada phone par port takrayenge.
+    proxy_missing = not any(os.path.exists(x) for x in
+        ("/usr/libexec/docker/docker-proxy", "/usr/bin/docker-proxy",
+         "/usr/local/bin/docker-proxy"))
+    def emu_run(host_net):
+        net = ["--network", "host"] if host_net else [
+            "-p", f"127.0.0.1:{inst['adb_port']}:5555",
+            "-p", f"127.0.0.1:{vnc_port}:6080"]
+        return run([*DOCKER, "run", "-d", "--privileged",
+            "--device", "/dev/kvm", "--restart", "unless-stopped",
+            "--cpus", PHONE_CPUS, "--memory", PHONE_MEM,
+            "--name", inst["container"],
+            "-e", f"EMULATOR_DEVICE={EMU_DEVICE}", "-e", "WEB_VNC=true",
+            *net, EMU_IMAGE], timeout=180)
+    host_net = proxy_missing and inst["adb_port"] == 5555
+    rc, out, err = emu_run(host_net)
+    if rc != 0 and not host_net and inst["adb_port"] == 5555 and "docker-proxy" in err:
+        # Port publish docker-proxy ki wajah se fail — aadha bana container
+        # hata kar host network se dobara try karo.
+        run([*DOCKER, "rm", "-f", inst["container"]], timeout=60)
+        rc, out, err = emu_run(True)
     if rc != 0:
         return False, "Emulator container create fail: " + (err.strip()[-500:] or out.decode(errors="ignore")[-300:])
     inst["backend"] = "emulator"

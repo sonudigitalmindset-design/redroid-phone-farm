@@ -224,12 +224,31 @@ if [ "$MODE" != "none" ]; then
       echo "emulator image download ho raha hai (~2-3 GB, 5-10 min lag sakta hai)..."
       docker pull "$PHONES_EMU_IMAGE" || { echo "ERROR: emulator image pull failed"; exit 1; }
     fi
-    if docker run -d --privileged --device /dev/kvm --restart unless-stopped \
-      --cpus "$PHONES_CPUS" --memory "$PHONES_MEM" \
-      --name redroid \
-      -e EMULATOR_DEVICE="$PHONES_EMU_DEVICE" -e WEB_VNC=true \
-      -p 127.0.0.1:5555:5555 -p 127.0.0.1:6080:6080 \
-      "$PHONES_EMU_IMAGE"; then
+    # Codespaces docker-in-docker me docker-proxy binary missing ho sakta hai
+    # ("failed to start userland proxy ... docker-proxy: no such file") — tab
+    # -p port publish fail hota hai. Host network me ADB 5555 / noVNC 6080
+    # seedha bind hote hain, proxy chahiye hi nahi.
+    EMU_NET=(-p 127.0.0.1:5555:5555 -p 127.0.0.1:6080:6080)
+    if [ ! -e /usr/libexec/docker/docker-proxy ] && [ ! -e /usr/bin/docker-proxy ]; then
+      echo "docker-proxy missing hai — host network use kar raha hoon (ADB 5555, noVNC 6080 direct)"
+      EMU_NET=(--network host)
+    fi
+    emu_run() {
+      docker run -d --privileged --device /dev/kvm --restart unless-stopped \
+        --cpus "$PHONES_CPUS" --memory "$PHONES_MEM" \
+        --name redroid \
+        -e EMULATOR_DEVICE="$PHONES_EMU_DEVICE" -e WEB_VNC=true \
+        "${EMU_NET[@]}" "$PHONES_EMU_IMAGE"
+    }
+    EMU_OUT="$(emu_run 2>&1)"; EMU_RC=$?
+    if [ $EMU_RC -ne 0 ] && printf '%s' "$EMU_OUT" | grep -q docker-proxy; then
+      echo "port publish docker-proxy se fail hua — host network se dobara try kar raha hoon"
+      docker rm -f redroid >/dev/null 2>&1 || true
+      EMU_NET=(--network host)
+      EMU_OUT="$(emu_run 2>&1)"; EMU_RC=$?
+    fi
+    [ -n "$EMU_OUT" ] && printf '%s\n' "$EMU_OUT"
+    if [ $EMU_RC -eq 0 ]; then
       echo "emulator phone created; boot 2-5 min — dashboard par screen aati rahegi"
       echo "noVNC screen (optional): Ports tab me 6080 forward karke kholo"
     else
