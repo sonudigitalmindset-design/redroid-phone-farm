@@ -1,0 +1,47 @@
+# Sonu Phone Farm - ReDroid phone(s) + dashboard
+# Prerequisite on host: binder kernel module loaded
+#   sudo modprobe binder_linux devices="binder,hwbinder,vndbinder"
+# (install.sh does this and persists it across reboot.)
+# ARM64 and x86_64 both work; ReDroid images are multi-arch. On x86_64,
+# ARM-only apps need native-bridge images - see README.
+services:
+  phone1:
+    image: ${PHONES_IMAGE:-redroid/redroid:13.0.0_mindthegapps}
+    container_name: redroid
+    privileged: true
+    restart: unless-stopped
+    cpus: ${PHONES_CPUS:-2}
+    mem_limit: ${PHONES_MEM:-5g}
+    shm_size: 1g
+    ports:
+      - "127.0.0.1:5555:5555"   # ADB localhost only, never public
+    volumes:
+      - ./data/phone1:/data
+    command:
+      - androidboot.redroid_width=720
+      - androidboot.redroid_height=1600
+      - androidboot.redroid_dpi=320
+      - androidboot.redroid_gpu_mode=guest
+      - androidboot.hardware=panther
+      - androidboot.bootloader=slider-1.2-9894658
+      # androidboot.serialno=2A261FDH000000   # set your own, dashboard also sets it
+  dashboard:
+    image: python:3.12-slim
+    container_name: phones-dashboard
+    restart: unless-stopped
+    network_mode: host          # needs host docker + adb + nsenter for MAC/proxy
+    privileged: true
+    environment:
+      PHONES_PORT: "3400"
+      PHONES_MAX: "${PHONES_MAX:-10}"
+      PHONES_TOKEN: "${PHONES_TOKEN:-}"
+      PHONES_BASE: /opt/redroid-dashboard
+      PHONES_IMAGE: ${PHONES_IMAGE:-redroid/redroid:13.0.0_mindthegapps}
+    volumes:
+      - ./dashboard:/opt/redroid-dashboard
+      - /var/run/docker.sock:/var/run/docker.sock
+    command: ["python3", "/opt/redroid-dashboard/server.py"]
+# NOTE: dashboard container needs docker CLI + adb + ffmpeg + redsocks on the
+# host PATH. On a fresh server prefer install.sh (systemd on host) - it
+# installs everything and is the tested path. Compose above is for the phone
+# container mainly; dashboard-on-host is the recommended setup.

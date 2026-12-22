@@ -1,0 +1,465 @@
+#!/usr/bin/env python3
+"""Sonu Phone Farm - ReDroid multi-instance dashboard. Stdlib only."""
+import base64, json, os, re, secrets, shlex, subprocess, threading, time
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
+
+TOKEN = os.environ.get("PHONES_TOKEN", "")
+PORT = int(os.environ.get("PHONES_PORT", "3400"))
+BIND = os.environ.get("PHONES_BIND", "127.0.0.1")
+BASE = os.environ.get("PHONES_BASE", "/opt/redroid-dashboard")
+STATE = os.path.join(BASE, "state.json")
+IMAGE = os.environ.get("PHONES_IMAGE", "redroid/redroid:13.0.0_mindthegapps")
+MAX_PHONES = int(os.environ.get("PHONES_MAX", "10"))
+PHONE_CPUS = os.environ.get("PHONES_CPUS", "2")
+PHONE_MEM = os.environ.get("PHONES_MEM", "5g")
+LOCK = threading.Lock()
+screen_cache = {}
+
+def run(cmd, timeout=30):
+    try:
+        p = subprocess.run(cmd, capture_output=True, timeout=timeout)
+        return p.returncode, p.stdout, p.stderr.decode(errors="ignore")
+    except Exception as e:
+        return 1, b"", str(e)
+
+def load_state():
+    if os.path.exists(STATE):
+        try: return json.load(open(STATE))
+        except Exception: pass
+    return {"instances": [{"id": 1, "name": "Phone 1", "container": "redroid", "adb_port": 5555,
+                            "data": "/opt/redroid/data", "width": 720, "height": 1280, "dpi": 320,
+                            "profile": {}, "proxy": {"type": "none"}}], "next_id": 2}
+
+def save_state(s):
+    os.makedirs(BASE, exist_ok=True)
+    tmp = STATE + ".tmp"
+    json.dump(s, open(tmp, "w"), indent=1)
+    os.replace(tmp, STATE)
+
+STATE_DATA = load_state(); save_state(STATE_DATA)
+
+def adb(inst, *args, timeout=30):
+    rc, out, err = run(["adb", "-s", f"127.0.0.1:{inst['adb_port']}", *args], timeout)
+    if rc != 0 and ("not found" in err or "offline" in err or "no devices" in err):
+        run(["adb", "connect", f"127.0.0.1:{inst['adb_port']}"], 10)
+        rc, out, err = run(["adb", "-s", f"127.0.0.1:{inst['adb_port']}", *args], timeout)
+    return rc, out, err
+
+def adb_shell(inst, cmd, timeout=30):
+    return adb(inst, "shell", cmd, timeout=timeout)
+
+def docker_status():
+    rc, out, _ = run(["sudo", "docker", "ps", "-a", "--format", "{{.Names}}|{{.State}}|{{.Status}}"])
+    d = {}
+    for line in out.decode(errors="ignore").splitlines():
+        p = line.split("|")
+        if len(p) >= 3: d[p[0]] = {"state": p[1], "status": p[2]}
+    return d
+
+def mem_available_mb():
+    for line in open("/proc/meminfo"):
+        if line.startswith("MemAvailable:"):
+            return int(line.split()[1]) // 1024
+    return 0
+
+def enrich(inst, ds):
+    i = dict(inst)
+    st = ds.get(inst["container"], {"state": "missing", "status": "not created"})
+    i["state"] = st["state"]; i["status"] = st["status"]; i["booted"] = False; i["model"] = ""
+    if st["state"] == "running":
+        rc, out, _ = adb_shell(inst, "getprop sys.boot_completed; getprop ro.product.model", timeout=6)
+        lines = out.decode(errors="ignore").strip().splitlines()
+        i["booted"] = bool(lines and lines[0].strip() == "1")
+        i["model"] = lines[1].strip() if len(lines) > 1 else ""
+    return i
+
+def create_instance(name, width, height, dpi):
+    with LOCK:
+        s = STATE_DATA
+        # resource guard: keep 2GB free, each phone ~900MB
+        if mem_available_mb() < 2900:
+            return None, f"RAM guard: only {mem_available_mb()} MB free. Stop a phone first."
+        nid = s["next_id"]; s["next_id"] += 1
+        port = 5555 + nid - 1
+        while any(x["adb_port"] == port for x in s["instances"]): port += 1
+        inst = {"id": nid, "name": name or f"Phone {nid}", "container": f"redroid-phone-{nid}",
+                "adb_port": port, "data": f"/opt/redroid/phones/{nid}/data",
+                "width": width, "height": height, "dpi": dpi, "profile": {}, "proxy": {"type": "none"}}
+        run(["sudo", "mkdir", "-p", inst["data"]])
+        ident = ensure_identity(inst)
+        rc, out, err = run(["sudo", "docker", "run", "-d", "--privileged", "--restart", "unless-stopped",
+            "--cpus", PHONE_CPUS, "--memory", PHONE_MEM, "--shm-size", "1g",
+            "--name", inst["container"], "-v", f"{inst['data']}:/data",
+            "-p", f"127.0.0.1:{port}:5555", IMAGE,
+            f"androidboot.redroid_width={width}", f"androidboot.redroid_height={height}",
+            f"androidboot.redroid_dpi={dpi}", "androidboot.redroid_gpu_mode=guest",
+            "androidboot.hardware=panther", "androidboot.bootloader=slider-1.2-9894658",
+            f"androidboot.serialno={ident['serial']}"], timeout=120)
+        if rc != 0: return None, err[-500:]
+        s["instances"].append(inst); save_state(s)
+        threading.Thread(target=lambda: wait_boot(inst) and deep_apply(inst), daemon=True).start()
+        return inst, None
+
+def find(iid):
+    for x in STATE_DATA["instances"]:
+        if x["id"] == iid: return x
+    return None
+
+def control_one(inst, a):
+    t = a.get("action")
+    if t == "tap":
+        x, y = int(a["x"] * inst["width"]), int(a["y"] * inst["height"])
+        adb_shell(inst, f"input tap {x} {y}")
+    elif t == "swipe":
+        adb_shell(inst, "input swipe %d %d %d %d %d" % (a["x1"]*inst["width"], a["y1"]*inst["height"],
+                  a["x2"]*inst["width"], a["y2"]*inst["height"], int(a.get("ms", 300))))
+    elif t == "key":
+        adb_shell(inst, f"input keyevent {int(a['code'])}")
+    elif t == "text":
+        txt = str(a.get("text", "")).replace(" ", "%s")
+        adb_shell(inst, "input text " + shlex.quote(txt))
+    elif t == "launch":
+        pkg = re.sub(r"[^A-Za-z0-9._]", "", str(a.get("package", "")))
+        adb_shell(inst, f"monkey -p {pkg} -c android.intent.category.LAUNCHER 1")
+    elif t == "shell":
+        rc, out, err = adb_shell(inst, str(a.get("cmd", ""))[:500])
+        return out.decode(errors="ignore")[-2000:] + err[-500:]
+    return "ok"
+
+
+# ---------- deep device identity ----------
+# Consistent real-device profile. Pixel 7 (panther) shipped with Android 13,
+# so model/fingerprint/build/security-patch all agree with the Android 13
+# ReDroid image. Every partition variant is written, plus serial, MAC,
+# Android ID, timezone/locale, device name and animation-off speed settings.
+# Honest limits: no modem (IMEI empty), no sensors, Play Integrity fails,
+# ro.boot.* props come from the kernel cmdline and some cannot be overridden
+# from build.prop (write-once ro.*), GPU renderer string stays ANGLE/SwiftShader.
+BUILD_PROP_FILES = ["/system/build.prop", "/vendor/build.prop",
+    "/system/product/etc/build.prop", "/system/system_ext/etc/build.prop",
+    "/system/system_dlkm/etc/build.prop", "/vendor/odm/etc/build.prop",
+    "/vendor/vendor_dlkm/etc/build.prop", "/vendor/odm_dlkm/etc/build.prop"]
+
+def deep_props(inst, p):
+    fp = "google/panther/panther:13/TQ3A.230805.001/10316531:user/release-keys"
+    props = {
+        "ro.product.model": "Pixel 7", "ro.product.brand": "google",
+        "ro.product.manufacturer": "Google", "ro.product.device": "panther",
+        "ro.product.name": "panther", "ro.product.board": "panther",
+        "ro.build.fingerprint": fp, "ro.build.id": "TQ3A.230805.001",
+        "ro.build.display.id": "TQ3A.230805.001",
+        "ro.build.description": "panther-user 13 TQ3A.230805.001 10316531 release-keys",
+        "ro.build.flavor": "panther-user", "ro.build.type": "user",
+        "ro.build.tags": "release-keys", "ro.build.user": "android-build",
+        "ro.build.host": "android-build", "ro.build.product": "panther",
+        "ro.build.version.incremental": "10316531",
+        "ro.build.version.security_patch": "2023-08-05",
+        "ro.build.date": "Tue Aug 1 00:00:00 UTC 2023",
+        "ro.build.date.utc": "1690848000",
+        "ro.build.characteristics": "nosdcard",
+        "ro.hardware": "panther", "ro.boot.hardware": "panther",
+        "ro.board.platform": "gs201", "ro.soc.manufacturer": "Google",
+        "ro.soc.model": "Tensor G2", "ro.chipname": "gs201",
+        "ro.bootloader": "slider-1.2-9894658",
+        "ro.product.first_api_level": "33",
+        "ro.product.locale": "en-IN",
+        "ro.serialno": p["serial"], "ro.boot.serialno": p["serial"],
+        "dalvik.vm.heapsize": "768m", "dalvik.vm.heapgrowthlimit": "384m",
+        "ro.kernel.qemu": "0",
+    }
+    # partition variants so no partition still says "redroid"
+    for part in ("system", "vendor", "product", "odm", "system_ext", "vendor_dlkm"):
+        for k in ("model", "brand", "manufacturer", "device", "name"):
+            props[f"ro.product.{part}.{k}"] = props[f"ro.product.{k}"]
+        props[f"ro.{part}.build.fingerprint"] = fp
+        props[f"ro.product.{part}.build.fingerprint"] = fp
+    for part in ("system", "vendor", "product", "odm", "system_ext", "vendor_dlkm", "odm_dlkm", "system_dlkm"):
+        props[f"ro.{part}.build.id"] = "TQ3A.230805.001"
+        props[f"ro.{part}.build.type"] = "user"
+        props[f"ro.{part}.build.tags"] = "release-keys"
+        props[f"ro.{part}.build.version.incremental"] = "10316531"
+        props[f"ro.{part}.build.version.release"] = "13"
+        props[f"ro.{part}.build.version.sdk"] = "33"
+    return props
+
+def ensure_identity(inst):
+    """Generate serial/Android ID/MAC once, persist in state.json profile."""
+    p = inst.setdefault("profile", {})
+    if not p.get("serial"):
+        p["serial"] = "2A261FDH" + "".join(secrets.choice("0123456789") for _ in range(6))
+    if not p.get("android_id"):
+        p["android_id"] = secrets.token_hex(8)
+    if not p.get("mac"):
+        p["mac"] = "00:1a:11:" + ":".join(f"{secrets.randbelow(256):02x}" for _ in range(3))
+    p.setdefault("preset", "pixel7")
+    p.setdefault("timezone", "Asia/Kolkata")
+    p.setdefault("locale", "en-IN")
+    with LOCK: save_state(STATE_DATA)
+    return p
+
+def write_build_props(inst, props):
+    lines = "".join(f"{k}={v}\n" for k, v in props.items())
+    tmp = f"/tmp/phones-props-{inst['id']}.txt"
+    open(tmp, "w").write(lines)
+    rc, out, err = run(["sudo", "docker", "cp", tmp, f"{inst['container']}:/data/local/tmp/props.txt"])
+    if rc != 0: return "docker cp failed: " + err[-300:]
+    files = " ".join(BUILD_PROP_FILES)
+    script = (
+        "while IFS= read -r line; do k=${line%%=*}; "
+        f"for f in {files}; do [ -f $f ] && sed -i \"/^$k=/d\" $f; done; done < /data/local/tmp/props.txt; "
+        f"for f in {files}; do [ -f $f ] && cat /data/local/tmp/props.txt >> $f; done; echo done")
+    rc, out, err = run(["sudo", "docker", "exec", inst["container"], "sh", "-c", script], timeout=60)
+    return None if rc == 0 else "build.prop edit failed: " + err[-300:]
+
+def apply_runtime(inst):
+    """Settings that live in /data or netns: re-apply after every boot."""
+    p = ensure_identity(inst)
+    cmds = [
+        f"settings put secure android_id {p['android_id']}",
+        "settings put global device_name 'Pixel 7'",
+        "settings put global bluetooth_name 'Pixel 7'",
+        f"setprop persist.sys.timezone {p['timezone']}",
+        f"setprop persist.sys.locale {p['locale']}",
+        "settings put global window_animation_scale 0",
+        "settings put global transition_animation_scale 0",
+        "settings put global animator_duration_scale 0",
+        "settings put system screen_off_timeout 2147483647",
+        "settings put global stay_on_while_plugged_in 3",
+    ]
+    adb_shell(inst, "; ".join(cmds), timeout=20)
+    # MAC on eth0 via container netns (host side, persists only until restart)
+    rc, out, _ = run(["sudo", "docker", "inspect", "-f", "{{.State.Pid}}", inst["container"]])
+    pid = out.decode().strip()
+    if pid and pid != "0":
+        run(["sudo", "nsenter", "-t", pid, "-n", "ip", "link", "set", "dev", "eth0", "down"])
+        run(["sudo", "nsenter", "-t", pid, "-n", "ip", "link", "set", "dev", "eth0", "address", p["mac"]])
+        run(["sudo", "nsenter", "-t", pid, "-n", "ip", "link", "set", "dev", "eth0", "up"])
+
+def wait_boot(inst, timeout_s=120):
+    t0 = time.time()
+    while time.time() - t0 < timeout_s:
+        rc, out, _ = adb_shell(inst, "getprop sys.boot_completed", timeout=6)
+        if out.decode(errors="ignore").strip() == "1": return True
+        time.sleep(3)
+    return False
+
+def deep_apply(inst, restart=True):
+    """Full deep identity: build.prop files + runtime settings + restart."""
+    p = ensure_identity(inst)
+    err = write_build_props(inst, deep_props(inst, p))
+    if err: return err
+    if restart:
+        run(["sudo", "docker", "restart", inst["container"]], timeout=90)
+        if not wait_boot(inst): return "profile written but phone did not boot in time"
+    apply_runtime(inst)
+    return "deep Pixel 7 identity applied (model/brand/fingerprint/serial/MAC/Android ID/timezone), animations off"
+
+def apply_profile(inst, p):
+    if p.get("preset") == "pixel7" or p.get("deep"):
+        inst["profile"] = {**inst.get("profile", {}), **{k: v for k, v in p.items() if v}}
+        return deep_apply(inst)
+    """Edit build.prop in container overlay (root) + android_id. Needs restart for ro.* props."""
+    props = {}
+    for k, prop in [("model","ro.product.model"),("brand","ro.product.brand"),
+                    ("manufacturer","ro.product.manufacturer"),("device","ro.product.device"),
+                    ("name","ro.product.name"),("fingerprint","ro.build.fingerprint")]:
+        if p.get(k): props[prop] = re.sub(r"[^A-Za-z0-9 ._:/-]", "", str(p[k]))[:120]
+    if props:
+        lines = "".join(f"{k}={v}\n" for k, v in props.items())
+        script = ("for f in /system/build.prop /vendor/build.prop; do "
+                  "grep -v -E '^(" + "|".join(re.escape(k) for k in props) + ")=' $f > /tmp/bp && cat /tmp/bp > $f; "
+                  f"printf %s {shlex.quote(lines)} >> $f; done; echo done")
+        rc, out, err = run(["sudo", "docker", "exec", inst["container"], "sh", "-c", script])
+        if rc != 0: return "build.prop edit failed: " + err[-300:]
+    inst["profile"] = p
+    with LOCK: save_state(STATE_DATA)
+    if p.get("android_id"):
+        aid = re.sub(r"[^a-fA-F0-9]", "", str(p["android_id"]))[:16] or secrets.token_hex(8)
+        adb_shell(inst, f"settings put secure android_id {aid}")
+    return "profile saved; restart phone to apply model/brand/fingerprint"
+
+def apply_proxy(inst, p):
+    typ = p.get("type", "none"); host = str(p.get("host", "")); port = int(p.get("port") or 0)
+    # clear old
+    adb_shell(inst, "settings put global http_proxy :0")
+    stop_redsocks(inst)
+    if typ == "http" and host and port:
+        adb_shell(inst, f"settings put global http_proxy {host}:{port}")
+        msg = "HTTP proxy set (apps that honour system proxy; some ignore it)"
+    elif typ == "socks5" and host and port:
+        msg = start_redsocks(inst, host, port, p.get("user",""), p.get("pass",""))
+    else:
+        msg = "proxy cleared"
+    inst["proxy"] = {"type": typ, "host": host, "port": port}
+    with LOCK: save_state(STATE_DATA)
+    return msg
+
+def redsocks_port(inst): return 18000 + inst["id"]
+
+def stop_redsocks(inst):
+    run(["sudo", "pkill", "-f", f"redsocks-{inst['id']}.conf"])
+    rc, out, _ = run(["sudo", "docker", "inspect", "-f", "{{.State.Pid}}", inst["container"]])
+    pid = out.decode().strip()
+    if pid and pid != "0":
+        run(["sudo", "nsenter", "-t", pid, "-n", "iptables", "-t", "nat", "-F", "OUTPUT"])
+
+def start_redsocks(inst, host, port, user, pw):
+    rp = redsocks_port(inst)
+    conf = f"""base {{ log_debug = off; log_info = on; daemon = on; redirector = iptables; }}
+redsocks {{ local_ip = 172.17.0.1; local_port = {rp}; ip = {host}; port = {port}; type = socks5;
+"""
+    if user: conf += f' login = "{user}"; password = "{pw}";\n'
+    conf += "}\n"
+    path = f"{BASE}/redsocks-{inst['id']}.conf"
+    run(["sudo", "mkdir", "-p", BASE])
+    p = subprocess.run(["sudo", "tee", path], input=conf.encode(), capture_output=True)
+    rc, out, err = run(["sudo", "redsocks", "-c", path])
+    if rc != 0: return "redsocks start failed: " + err[-300:]
+    rc, out, _ = run(["sudo", "docker", "inspect", "-f", "{{.State.Pid}}", inst["container"]])
+    pid = out.decode().strip()
+    if not pid or pid == "0": return "phone not running"
+    # DNAT container TCP (80/443/all) to redsocks on docker gateway; skip proxy host itself
+    cmds = [["sudo","nsenter","-t",pid,"-n","iptables","-t","nat","-F","OUTPUT"],
+            ["sudo","nsenter","-t",pid,"-n","iptables","-t","nat","-A","OUTPUT","-d",host,"-j","RETURN"],
+            ["sudo","nsenter","-t",pid,"-n","iptables","-t","nat","-A","OUTPUT","-p","tcp","-j","DNAT","--to-destination",f"172.17.0.1:{rp}"]]
+    for c in cmds:
+        rc, out, err = run(c)
+        if rc != 0: return "iptables failed: " + err[-300:]
+    return "SOCKS5 proxy active for TCP (DNS/UDP not proxied)"
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def authed(self, q):
+        tok = self.headers.get("X-Phones-Token") or q.get("token", [""])[0]
+        cookie = self.headers.get("Cookie", "")
+        m = re.search(r"phones_token=([^;]+)", cookie)
+        if m: tok = m.group(1)
+        if not TOKEN: return True  # no token configured = open (user choice)
+        return secrets.compare_digest(tok or "", TOKEN)
+    def send_json(self, obj, code=200):
+        body = json.dumps(obj).encode()
+        self.send_response(code); self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+    def body_json(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > 260_000_000: return {}
+        try: return json.loads(self.rfile.read(n) or b"{}")
+        except Exception: return {}
+    def do_GET(self):
+        u = urlparse(self.path); q = parse_qs(u.query)
+        if u.path in ("/", "/index.html"):
+            html = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "index.html"), "rb").read()
+            self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(html))); self.end_headers(); self.wfile.write(html); return
+        if not self.authed(q): return self.send_json({"error": "unauthorized"}, 401)
+        if u.path == "/api/instances":
+            ds = docker_status()
+            with ThreadPoolExecutor(10) as ex:
+                items = list(ex.map(lambda i: enrich(i, ds), STATE_DATA["instances"]))
+            return self.send_json({"instances": items, "mem_available_mb": mem_available_mb()})
+        m = re.match(r"/api/instances/(\d+)/screen\.(png|jpg)$", u.path)
+        if m:
+            inst = find(int(m.group(1)))
+            if not inst: return self.send_json({"error": "not found"}, 404)
+            want_jpg = m.group(2) == "jpg"
+            now = time.time(); cached = screen_cache.get(inst["id"])
+            if cached and now - cached[0] < 0.4 and q.get('fresh',[''])[0] != '1':
+                png = cached[1]
+            else:
+                rc, png, err = adb(inst, "exec-out", "screencap", "-p", timeout=15)
+                if rc != 0 or len(png) < 1000: return self.send_json({"error": "screen unavailable"}, 503)
+                screen_cache[inst["id"]] = (now, png)
+            data, ctype = png, "image/png"
+            if want_jpg:
+                try:
+                    pr = subprocess.run(["ffmpeg", "-v", "error", "-i", "pipe:0",
+                        "-vf", "scale=540:-1", "-q:v", "6", "-f", "image2", "pipe:1"],
+                        input=png, capture_output=True, timeout=10)
+                    if pr.returncode == 0 and len(pr.stdout) > 1000:
+                        data, ctype = pr.stdout, "image/jpeg"
+                except Exception: pass
+            self.send_response(200); self.send_header("Content-Type", ctype)
+            self.send_header("Cache-Control", "no-store"); self.send_header("Content-Length", str(len(data)))
+            self.end_headers(); self.wfile.write(data); return
+        return self.send_json({"error": "not found"}, 404)
+    def do_POST(self):
+        u = urlparse(self.path); q = parse_qs(u.query)
+        if u.path == "/api/login":
+            b = self.body_json()
+            if not TOKEN or secrets.compare_digest(str(b.get("token", "")), TOKEN):
+                body = b'{"ok":true}'
+                self.send_response(200); self.send_header("Content-Type", "application/json")
+                self.send_header("Set-Cookie", f"phones_token={TOKEN}; Path=/phones/; Max-Age=2592000; SameSite=Lax")
+                self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body); return
+            return self.send_json({"error": "wrong token"}, 401)
+        if not self.authed(q): return self.send_json({"error": "unauthorized"}, 401)
+        b = self.body_json()
+        if u.path == "/api/instances":
+            if len(STATE_DATA["instances"]) >= MAX_PHONES:
+                return self.send_json({"created": [], "error": f"Max {MAX_PHONES} phone(s) allowed (PHONES_MAX)."}, 400)
+            count = min(int(b.get("count") or 1), MAX_PHONES - len(STATE_DATA["instances"])); created = []; err = None
+            for k in range(count):
+                inst, err = create_instance(b.get("name"), int(b.get("width") or 720),
+                                            int(b.get("height") or 1280), int(b.get("dpi") or 320))
+                if err: break
+                created.append(inst["id"])
+            return self.send_json({"created": created, "error": err}, 200 if created else 400)
+        if u.path == "/api/control":
+            ids = b.get("ids") or []
+            targets = [find(i) for i in ids if find(i)]
+            with ThreadPoolExecutor(10) as ex:
+                results = list(ex.map(lambda i: control_one(i, b), targets))
+            return self.send_json({"ok": True, "targets": len(targets), "results": results})
+        if u.path == "/api/install":
+            ids = b.get("ids") or []; targets = [find(i) for i in ids if find(i)]
+            data = base64.b64decode(b.get("apk_base64", ""))
+            if len(data) < 1000: return self.send_json({"error": "bad apk"}, 400)
+            path = f"/tmp/phones-{int(time.time())}.apk"; open(path, "wb").write(data)
+            def inst_one(i):
+                rc, out, err = adb(i, "install", "-r", path, timeout=300)
+                return out.decode(errors="ignore")[-300:] + err[-300:]
+            with ThreadPoolExecutor(5) as ex: results = list(ex.map(inst_one, targets))
+            os.unlink(path)
+            return self.send_json({"ok": True, "results": results})
+        m = re.match(r"/api/instances/(\d+)/(start|stop|restart|delete|profile|proxy|root)$", u.path)
+        if m:
+            inst = find(int(m.group(1))); act = m.group(2)
+            if not inst: return self.send_json({"error": "not found"}, 404)
+            if act == "start":
+                if mem_available_mb() < 2000: return self.send_json({"error": "RAM guard: not enough free RAM"}, 400)
+                rc, out, err = run(["sudo", "docker", "start", inst["container"]], timeout=60)
+                threading.Thread(target=lambda: wait_boot(inst) and apply_runtime(inst), daemon=True).start()
+            elif act == "stop":
+                stop_redsocks(inst)
+                rc, out, err = run(["sudo", "docker", "stop", inst["container"]], timeout=60)
+            elif act == "restart":
+                rc, out, err = run(["sudo", "docker", "restart", inst["container"]], timeout=90)
+                threading.Thread(target=lambda: wait_boot(inst) and apply_runtime(inst), daemon=True).start()
+                if inst.get("proxy", {}).get("type") == "socks5":
+                    threading.Timer(25, lambda: apply_proxy(inst, inst["proxy"])).start()
+            elif act == "delete":
+                if inst["id"] == 1: return self.send_json({"error": "Phone 1 is the original, delete blocked"}, 400)
+                stop_redsocks(inst)
+                rc, out, err = run(["sudo", "docker", "rm", "-f", inst["container"]], timeout=60)
+                if b.get("wipe"): run(["sudo", "rm", "-rf", os.path.dirname(inst["data"])])
+                with LOCK:
+                    STATE_DATA["instances"] = [x for x in STATE_DATA["instances"] if x["id"] != inst["id"]]
+                    save_state(STATE_DATA)
+            elif act == "profile":
+                return self.send_json({"ok": True, "message": apply_profile(inst, b)})
+            elif act == "proxy":
+                return self.send_json({"ok": True, "message": apply_proxy(inst, b)})
+            elif act == "root":
+                rc, out, err = adb(inst, "root", timeout=20)
+                time.sleep(2)
+                rc2, out2, _ = adb_shell(inst, "id")
+                return self.send_json({"ok": b"uid=0" in out2, "message": out2.decode(errors="ignore").strip()})
+            return self.send_json({"ok": rc == 0, "error": err[-400:] if rc else None})
+        return self.send_json({"error": "not found"}, 404)
+
+if __name__ == "__main__":
+    os.makedirs(BASE, exist_ok=True)
+    print(f"phones dashboard on {BIND}:{PORT}", flush=True)
+    ThreadingHTTPServer((BIND, PORT), H).serve_forever()

@@ -1,0 +1,171 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Sonu Phone Farm</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:Inter,system-ui,sans-serif;background:#06070b;color:#eef2ff}
+header{position:sticky;top:0;z-index:20;display:flex;gap:10px;align-items:center;padding:14px 16px;background:rgba(8,10,18,.85);backdrop-filter:blur(16px);border-bottom:1px solid #ffffff14;flex-wrap:wrap}
+h1{font-size:19px;margin:0;letter-spacing:.02em}h1 span{color:#3b82f6}.muted{color:#8b94a7;font-size:12px}
+button,input,select{background:#111625;color:#eef2ff;border:1px solid #ffffff1f;border-radius:11px;padding:10px 13px;font-size:14px;min-height:44px}
+button{cursor:pointer;font-weight:600}button.primary{background:linear-gradient(135deg,#2563eb,#1d4ed8);border:0}
+button.danger{background:#3a1220;color:#fb7185}button:active{transform:scale(.98)}
+main{padding:16px;max-width:1500px;margin:auto}
+.bar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;background:#0c0f1acc;border:1px solid #ffffff14;border-radius:16px;padding:12px;margin-bottom:14px}
+.bar input[type=text]{flex:1;min-width:140px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:14px}
+.card{background:#0c0f1a;border:1px solid #ffffff14;border-radius:18px;overflow:hidden}
+.card.sel{border-color:#3b82f6;box-shadow:0 0 0 1px #3b82f6}
+.card img{width:100%;aspect-ratio:9/16;object-fit:cover;background:#000;display:block;cursor:pointer}
+.card .meta{padding:10px 12px}.row{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.pill{font-size:11px;padding:3px 8px;border-radius:99px;background:#12291c;color:#34d399}.pill.off{background:#2a1218;color:#fb7185}.pill.boot{background:#2a2110;color:#fbbf24}
+.card .actions{display:flex;gap:6px;padding:0 12px 12px;flex-wrap:wrap}.card .actions button{flex:1;padding:8px 4px;font-size:12px;min-height:38px}
+.chk{width:22px;height:22px;accent-color:#2563eb}
+#login{position:fixed;inset:0;display:grid;place-items:center;background:#06070b;z-index:50}
+#login .box{background:#0c0f1a;border:1px solid #ffffff1a;border-radius:20px;padding:28px;width:min(92vw,380px);display:grid;gap:12px}
+.modal{position:fixed;inset:0;background:rgba(0,0,0,.78);z-index:40;display:none;place-items:center;padding:12px}
+.modal.on{display:grid}.sheet{background:#0c0f1a;border:1px solid #ffffff1f;border-radius:20px;padding:16px;width:min(96vw,860px);max-height:94vh;overflow:auto}
+.sheet h2{margin:0 0 12px;font-size:17px}.form{display:grid;grid-template-columns:1fr 1fr;gap:10px}.form label{font-size:12px;color:#8b94a7;display:grid;gap:5px}
+@media(max-width:640px){.form{grid-template-columns:1fr}.grid{grid-template-columns:repeat(auto-fill,minmax(150px,1fr))}}
+#fullWrap{display:grid;grid-template-columns:minmax(240px,380px) 1fr;gap:16px}@media(max-width:720px){#fullWrap{grid-template-columns:1fr}}
+#fullImg{width:100%;border-radius:16px;background:#000;touch-action:none;cursor:pointer;user-select:none;-webkit-user-select:none;-webkit-user-drag:none}
+#fullScreenWrap{position:relative}
+.tapdot{position:absolute;width:34px;height:34px;border:3px solid #3b82f6;border-radius:50%;transform:translate(-50%,-50%);pointer-events:none;animation:tapdot .55s ease-out forwards;z-index:5}
+@keyframes tapdot{from{opacity:1;scale:.5}to{opacity:0;scale:1.6}}
+.keys{display:flex;gap:6px;flex-wrap:wrap}.keys button{flex:1}
+#toast{position:fixed;left:16px;right:16px;bottom:18px;z-index:60;background:#131a2e;border:1px solid #ffffff26;border-radius:14px;padding:13px 16px;display:none;max-width:640px;margin:auto}
+</style></head><body>
+
+
+<header><h1>Sonu <span>Phone Farm</span></h1><span class="muted" id="stats"></span>
+<span style="flex:1"></span>
+<button onclick="selectAll(true)">Select all</button><button onclick="selectAll(false)">Clear</button>
+<button class="primary" onclick="openCreate()">+ New Phone</button></header>
+<main>
+<div class="bar"><b>Broadcast</b><span class="muted" id="selCount">0 selected</span>
+<input type="text" id="bText" placeholder="Text to type on all selected">
+<button onclick="broadcast({action:'text',text:val('bText')})">Type</button>
+<input type="text" id="bPkg" placeholder="App package e.g. com.whatsapp" style="flex:0 1 220px">
+<button onclick="broadcast({action:'launch',package:val('bPkg')})">Launch app</button>
+<button onclick="broadcast({action:'key',code:3})">Home</button>
+<button onclick="broadcast({action:'key',code:4})">Back</button>
+<button onclick="broadcast({action:'key',code:187})">Recents</button>
+<label button style="display:inline-block"><button onclick="document.getElementById('apk').click()">Install APK</button></label>
+<input type="file" id="apk" accept=".apk" hidden onchange="installApk(this)">
+</div>
+<div class="grid" id="grid"></div>
+<p class="muted">Tap a phone screen for full control. Tick phones, then broadcast tap / text / keys / app launch to all at once. Live thumbnails refresh every 2s (JPEG, fast).</p>
+</main>
+
+<div class="modal" id="createM"><div class="sheet"><h2>Create phones</h2>
+<div class="form">
+<label>Name<input id="cName" placeholder="Phone"></label>
+<label>How many (max 1 total)<input id="cCount" type="number" value="1" min="1" max="1"></label>
+<label>Width<input id="cW" type="number" value="720"></label>
+<label>Height<input id="cH" type="number" value="1280"></label>
+<label>DPI<input id="cDpi" type="number" value="320"></label>
+</div><p class="muted">RAM guard stops creation when server memory is low. Each phone uses roughly 0.7–1 GB RAM.</p>
+<div class="row"><button onclick="closeM('createM')">Cancel</button><button class="primary" onclick="createPhones()">Create</button></div></div></div>
+
+<div class="modal" id="fullM"><div class="sheet"><div class="row"><h2 id="fullTitle">Phone</h2><button onclick="closeM('fullM')">Close</button></div>
+<div id="fullWrap"><div id="fullScreenWrap"><img id="fullImg" alt="phone screen" draggable="false"></div>
+<div style="display:grid;gap:12px;align-content:start">
+<div class="keys"><button onclick="key(3)">Home</button><button onclick="key(4)">Back</button><button onclick="key(187)">Recents</button><button onclick="key(26)">Power</button></div>
+<div class="row"><input id="fText" placeholder="Type text" style="flex:1"><button class="primary" onclick="sendText()">Type</button><button onclick="key(66)">Enter</button></div>
+<div class="row"><input id="fPkg" placeholder="App package" style="flex:1"><button onclick="launch()">Launch</button></div>
+<div class="keys"><button onclick="act('start')">Start</button><button onclick="act('stop')">Stop</button><button onclick="act('restart')">Restart</button><button onclick="act('root')">Root check</button></div>
+<button onclick="shot()">Download screenshot</button>
+<button onclick="openProfile()">Device modification (model / brand / Android ID)</button>
+<button onclick="deepProfile()">Deep real device: Pixel 7 (fingerprint/serial/MAC/timezone)</button>
+<button onclick="openProxy()">Proxy (HTTP / SOCKS5)</button>
+<button class="danger" onclick="delPhone()">Delete phone</button>
+<p class="muted">Mouse click = tap. Mouse drag = swipe. Mouse wheel = scroll. If broadcast phones are ticked, tap/swipe goes to all ticked phones too.</p>
+</div></div></div></div>
+
+<div class="modal" id="profM"><div class="sheet"><h2>Device modification</h2><div class="form">
+<label>Model<input id="pModel" placeholder="Pixel 8"></label><label>Brand<input id="pBrand" placeholder="google"></label>
+<label>Manufacturer<input id="pMan" placeholder="Google"></label><label>Device codename<input id="pDevice" placeholder="shiba"></label>
+<label>Name<input id="pName" placeholder="shiba"></label><label>Fingerprint<input id="pFp" placeholder="google/shiba/shiba:14/..."></label>
+<label>Android ID (blank = keep, 'new' = random)<input id="pAid"></label></div>
+<p class="muted">Model/brand/fingerprint apply after phone restart. IMEI cannot be truly changed — ReDroid has no real modem/IMEI; apps reading IMEI get empty/emulator values.</p>
+<div class="row"><button onclick="closeM('profM')">Cancel</button><button class="primary" onclick="saveProfile()">Save + Restart</button></div></div></div>
+
+<div class="modal" id="proxyM"><div class="sheet"><h2>Proxy</h2><div class="form">
+<label>Type<select id="xType"><option value="none">None</option><option value="http">HTTP</option><option value="socks5">SOCKS5</option></select></label>
+<label>Host<input id="xHost" placeholder="1.2.3.4"></label><label>Port<input id="xPort" type="number"></label>
+<label>Username<input id="xUser"></label><label>Password<input id="xPass" type="password"></label></div>
+<p class="muted">SOCKS5 routes phone TCP traffic through proxy. HTTP uses Android system proxy (some apps ignore it). DNS/UDP not proxied.</p>
+<div class="row"><button onclick="closeM('proxyM')">Cancel</button><button class="primary" onclick="saveProxy()">Apply proxy</button></div></div></div>
+
+<div id="toast"></div>
+<script>
+let phones=[],selected=new Set(),current=null,fullTimer=null;
+const $=id=>document.getElementById(id),val=id=>$(id).value.trim();
+function toast(m){const t=$('toast');t.textContent=m;t.style.display='block';setTimeout(()=>t.style.display='none',4200)}
+async function api(path,body){const r=await fetch('api'+path,{method:body?'POST':'GET',headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});
+ const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||('HTTP '+r.status));return d}
+async function load(){try{const d=await api('/instances');phones=d.instances;
+ $('stats').textContent=phones.length+' phones · '+phones.filter(p=>p.booted).length+' live · RAM free '+(d.mem_available_mb/1024).toFixed(1)+' GB';
+ render()}catch(e){toast(e.message)}}
+function render(){const g=$('grid');g.innerHTML=phones.map(p=>`
+ <div class="card ${selected.has(p.id)?'sel':''}" id="card${p.id}">
+ <img src="api/instances/${p.id}/screen.jpg?t=${Date.now()}" onclick="openFull(${p.id})" onerror="this.style.opacity=.25" alt="">
+ <div class="meta"><div class="row"><b>${p.name}</b><input class="chk" type="checkbox" ${selected.has(p.id)?'checked':''} onchange="toggleSel(${p.id},this.checked)"></div>
+ <div class="row"><span class="muted">${p.model||p.container}</span>
+ <span class="pill ${p.booted?'':(p.state==='running'?'boot':'off')}">${p.booted?'LIVE':p.state}</span></div>
+ <div class="muted">ADB :${p.adb_port} · ${p.width}x${p.height}${p.proxy&&p.proxy.type!=='none'?' · proxy '+p.proxy.type:''}</div></div>
+ <div class="actions"><button onclick="openFull(${p.id})">Control</button>
+ <button onclick="quick(${p.id},'${p.state==='running'?'stop':'start'}')">${p.state==='running'?'Stop':'Start'}</button>
+ <button onclick="quick(${p.id},'restart')">Restart</button></div></div>`).join('');
+ $('selCount').textContent=selected.size+' selected'}
+function toggleSel(id,on){on?selected.add(id):selected.delete(id);render()}
+function selectAll(on){selected=on?new Set(phones.map(p=>p.id)):new Set();render()}
+async function quick(id,a){try{toast(a+'…');await api(`/instances/${id}/${a}`,{});setTimeout(load,1500)}catch(e){toast(e.message)}}
+function targets(){const ids=[...selected];if(current&&!ids.includes(current))ids.push(current);return ids}
+async function broadcast(a){const ids=[...selected];if(!ids.length)return toast('Pehle phones tick karo');
+ try{await api('/control',{ids,...a});toast('Sent to '+ids.length+' phones')}catch(e){toast(e.message)}}
+async function control(a){try{await api('/control',{ids:targets(),...a})}catch(e){toast(e.message)}}
+function openCreate(){$('createM').classList.add('on')}
+async function createPhones(){try{toast('Creating…');const d=await api('/instances',{name:val('cName'),count:+val('cCount')||1,width:+val('cW')||720,height:+val('cH')||1280,dpi:+val('cDpi')||320});
+ closeM('createM');toast('Created '+d.created.length+' phone(s)'+(d.error?' · '+d.error:''));load()}catch(e){toast(e.message)}}
+function closeM(id){$(id).classList.remove('on');if(id==='fullM'){clearInterval(fullTimer);current=null}}
+function openFull(id){current=id;const p=phones.find(x=>x.id===id);$('fullTitle').textContent=p.name+' — '+p.state;
+ $('fullM').classList.add('on');refreshFull();clearInterval(fullTimer);fullTimer=setInterval(refreshFull,800)}
+function refreshFull(){if(current&&!down)$('fullImg').src=`api/instances/${current}/screen.jpg?fresh=1&t=${Date.now()}`}
+let down=null;const img=$('fullImg');
+function pos(e){const r=img.getBoundingClientRect();return{x:Math.min(1,Math.max(0,(e.clientX-r.left)/r.width)),y:Math.min(1,Math.max(0,(e.clientY-r.top)/r.height))}}
+function dot(p){const d=document.createElement('div');d.className='tapdot';d.style.left=(p.x*100)+'%';d.style.top=(p.y*100)+'%';$('fullScreenWrap').appendChild(d);setTimeout(()=>d.remove(),600)}
+img.addEventListener('dragstart',e=>e.preventDefault());
+img.addEventListener('contextmenu',e=>e.preventDefault());
+img.addEventListener('pointerdown',e=>{e.preventDefault();try{img.setPointerCapture(e.pointerId)}catch(_){}const p=pos(e);down={...p,t:Date.now()};dot(p)});
+img.addEventListener('pointerup',async e=>{if(!down)return;e.preventDefault();const p=pos(e),d=down;down=null;
+ const dx=p.x-d.x,dy=p.y-d.y;
+ if(Math.hypot(dx,dy)<0.02)await control({action:'tap',x:p.x,y:p.y});
+ else await control({action:'swipe',x1:d.x,y1:d.y,x2:p.x,y2:p.y,ms:Math.max(120,Date.now()-d.t)});
+ setTimeout(refreshFull,350);setTimeout(refreshFull,900)});
+img.addEventListener('pointercancel',()=>{down=null});
+img.addEventListener('wheel',e=>{e.preventDefault();const up=e.deltaY>0;control({action:'swipe',x1:.5,y1:up?.75:.3,x2:.5,y2:up?.3:.75,ms:250});setTimeout(refreshFull,600)},{passive:false});
+function key(c){control({action:'key',code:c});setTimeout(refreshFull,600)}
+function sendText(){control({action:'text',text:val('fText')});$('fText').value=''}
+function launch(){control({action:'launch',package:val('fPkg')})}
+async function act(a){try{const d=await api(`/instances/${current}/${a}`,{});toast(d.message||a+' done');load()}catch(e){toast(e.message)}}
+function shot(){window.open(`api/instances/${current}/screen.png`,'_blank')}
+async function delPhone(){if(!confirm('Delete this phone and its data?'))return;
+ try{await api(`/instances/${current}/delete`,{wipe:true});closeM('fullM');load()}catch(e){toast(e.message)}}
+function openProfile(){const p=phones.find(x=>x.id===current),pr=p.profile||{};
+ $('pModel').value=pr.model||'';$('pBrand').value=pr.brand||'';$('pMan').value=pr.manufacturer||'';
+ $('pDevice').value=pr.device||'';$('pName').value=pr.name||'';$('pFp').value=pr.fingerprint||'';$('pAid').value='';
+ $('profM').classList.add('on')}
+async function deepProfile(){if(!confirm('Deep Pixel 7 identity apply hoga, phone restart hoga. Continue?'))return;toast('Deep identity apply ho raha hai...');try{const d=await api(`/instances/${current}/profile`,{preset:'pixel7',deep:true});toast(d.message);load()}catch(e){toast(e.message)}}
+async function saveProfile(){let aid=val('pAid');if(aid==='new')aid=[...crypto.getRandomValues(new Uint8Array(8))].map(b=>b.toString(16).padStart(2,'0')).join('');
+ try{const d=await api(`/instances/${current}/profile`,{model:val('pModel'),brand:val('pBrand'),manufacturer:val('pMan'),device:val('pDevice'),name:val('pName'),fingerprint:val('pFp'),android_id:aid});
+ toast(d.message);closeM('profM');await api(`/instances/${current}/restart`,{});toast('Restarting with new identity…')}catch(e){toast(e.message)}}
+function openProxy(){const p=phones.find(x=>x.id===current),x=p.proxy||{};
+ $('xType').value=x.type||'none';$('xHost').value=x.host||'';$('xPort').value=x.port||'';$('proxyM').classList.add('on')}
+async function saveProxy(){try{const d=await api(`/instances/${current}/proxy`,{type:val('xType'),host:val('xHost'),port:+val('xPort')||0,user:val('xUser'),pass:val('xPass')});
+ toast(d.message);closeM('proxyM');load()}catch(e){toast(e.message)}}
+function installApk(inp){const f=inp.files[0];if(!f)return;const ids=[...selected];
+ if(!ids.length)return toast('Pehle phones tick karo');toast('Uploading APK…');
+ const r=new FileReader();r.onload=async()=>{try{const b64=r.result.split(',')[1];
+ const d=await api('/install',{ids,apk_base64:b64});toast('Install: '+d.results.join(' | ').slice(0,300))}catch(e){toast(e.message)}};
+ r.readAsDataURL(f);inp.value=''}
+load();setInterval(()=>{if(!document.hidden)load()},2000);
+</script></body></html>
