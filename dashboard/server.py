@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Sonu Phone Farm - ReDroid multi-instance dashboard. Stdlib only."""
-import base64, json, os, re, secrets, shlex, subprocess, threading, time
+import base64, json, os, random, re, secrets, shlex, subprocess, threading, time
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
@@ -347,6 +347,50 @@ def deep_props(inst, p):
         "ro.serialno": p["serial"], "ro.boot.serialno": p["serial"],
         "dalvik.vm.heapsize": "768m", "dalvik.vm.heapgrowthlimit": "384m",
         "ro.kernel.qemu": "0",
+        # --- Real mode: har point consistent (carrier/network/security/cpu) ---
+        "ro.secure": "1", "ro.debuggable": "1", "ro.adb.secure": "0",  # adb control ke liye zaroori
+        "ro.allow.mock.location": "0", "ro.config.low_ram": "false",
+        "ro.boot.verifiedbootstate": "green", "ro.boot.flash.locked": "1",
+        "ro.boot.vbmeta.device_state": "locked", "ro.boot.veritymode": "enforcing",
+        "ro.warranty_bit": "0", "ro.boot.warranty_bit": "0",
+        "sys.oem_unlock_allowed": "0", "ro.oem_unlock_supported": "0",
+        "ro.opengles.version": "196610",
+        # asal GPU driver yahi hai (angle/pastel) — mali likhne se SF crash/bootloop
+        "ro.hardware.egl": "angle", "ro.hardware.vulkan": "pastel",
+        "ro.telephony.default_network": "33",
+        "persist.radio.multisim.config": "dsds",
+        "ro.carrier": "unknown",
+        "gsm.operator.alpha": p.get("carrier", "Jio"),
+        "gsm.sim.operator.alpha": p.get("carrier", "Jio"),
+        "gsm.operator.numeric": p.get("carrier_code", "405863"),
+        "gsm.sim.operator.numeric": p.get("carrier_code", "405863"),
+        "gsm.operator.iso-country": "in", "gsm.sim.operator.iso-country": "in",
+        "gsm.network.type": "LTE", "gsm.data.network.type": "LTE",
+        "wifi.interface": "wlan0", "ro.wifi.channels": "",
+        "ro.config.ringtone": "Your_new_adventure.ogg",
+        "ro.config.notification_sound": "Eureka.ogg",
+        "ro.config.alarm_alert": "Bright_morning.ogg",
+        "persist.sys.usb.config": "adb",  # mtp,adb par ReDroid adbd auto-start nahi hota
+        "persist.service.adb.enable": "1",
+        "service.adb.tcp.port": "5555",
+        "ro.build.version.release_or_codename": "13",
+        "ro.build.version.preview_sdk": "0",
+        "ro.build.version.codename": "REL",
+        "ro.product.first_api_level": "33",
+        "ro.vendor.build.security_patch": "2023-08-05",
+        "ro.com.google.gmsversion": "13_202308",
+        "ro.setupwizard.mode": "OPTIONAL",
+        "ro.opa.eligible_device": "true",
+        "ro.com.google.ime.theme_id": "5",
+        "persist.vendor.sensors.enable": "true",
+        "ro.sensor.accelerometer": "true", "ro.sensor.gyroscope": "true",
+        "ro.sensor.compass": "true", "ro.sensor.proximity": "true",
+        "ro.sensor.light": "true", "ro.sensor.barometer": "true",
+        "ro.camera.aux.packagelist": "com.google.android.GoogleCamera",
+        "persist.vendor.camera.auxapp.list": "com.google.android.GoogleCamera",
+        "ro.vendor.camera.aux.packagelist": "com.google.android.GoogleCamera",
+        "ro.sf.lcd_density": str(inst.get("dpi") or 240),
+        "qemu.hw.mainkeys": "0",
     }
     # partition variants so no partition still says "redroid"
     for part in ("system", "vendor", "product", "odm", "system_ext", "vendor_dlkm"):
@@ -372,9 +416,18 @@ def ensure_identity(inst):
         p["android_id"] = secrets.token_hex(8)
     if not p.get("mac"):
         p["mac"] = "00:1a:11:" + ":".join(f"{secrets.randbelow(256):02x}" for _ in range(3))
+    if not p.get("bt_mac"):
+        p["bt_mac"] = "00:1a:11:" + ":".join(f"{secrets.randbelow(256):02x}" for _ in range(3))
+    if not p.get("wifi_mac"):
+        p["wifi_mac"] = p["mac"]
     p.setdefault("preset", "pixel7")
     p.setdefault("timezone", "Asia/Kolkata")
     p.setdefault("locale", "en-IN")
+    # Real mode defaults (persisted; battery level drift thread se badalta hai)
+    p.setdefault("carrier", "Jio"); p.setdefault("carrier_code", "405863")
+    p.setdefault("battery_level", 73); p.setdefault("charging", True)
+    p.setdefault("lat", 28.6139); p.setdefault("lon", 77.2090)  # New Delhi
+    p.setdefault("brightness", 160); p.setdefault("volume", 10)
     with LOCK: save_state(STATE_DATA)
     return p
 
@@ -406,8 +459,23 @@ def apply_runtime(inst):
         "settings put global animator_duration_scale 0",
         "settings put system screen_off_timeout 2147483647",
         "settings put global stay_on_while_plugged_in 3",
+        "settings put secure long_press_timeout 300",
+        "settings put secure multi_press_timeout 300",
+        "settings put system pointer_speed 2",
+        "settings put global wifi_scan_always_enabled 0",
+        "settings put global ble_scan_always_enabled 0",
+        f"wm size {inst['width']}x{inst['height']}",
+        f"wm density {inst['dpi']}",
+        "cmd role add-role-holder --user 0 android.app.role.BROWSER org.mozilla.fennec_fdroid",
     ]
+    for pkg in ("com.google.android.marvin.talkback", "com.google.android.projection.gearhead",
+                "com.google.android.feedback", "com.google.android.partnersetup",
+                "com.android.music", "com.android.musicfx",
+                "com.google.android.googlequicksearchbox"):
+        cmds.append(f"pm disable-user --user 0 {pkg} >/dev/null 2>&1")
     adb_shell(inst, "; ".join(cmds), timeout=20)
+    if p.get("real"):
+        apply_real(inst)
     # MAC on eth0 via container netns (host side, persists only until restart)
     rc, out, _ = run([*DOCKER, "inspect", "-f", "{{.State.Pid}}", inst["container"]])
     pid = out.decode().strip()
@@ -416,11 +484,142 @@ def apply_runtime(inst):
         run(["sudo", "nsenter", "-t", pid, "-n", "ip", "link", "set", "dev", "eth0", "address", p["mac"]])
         run(["sudo", "nsenter", "-t", pid, "-n", "ip", "link", "set", "dev", "eth0", "up"])
 
-def wait_boot(inst, timeout_s=120):
+# ---------- Real mode: battery/GPS/network/settings, live drift ----------
+# Battery: dumpsys battery set (present/level/ac/status/temp/counter) — health/
+# voltage is build me set nahi hote (unknown option), wo 1/0 rehte hain.
+# GPS: test provider (mock) — apps ko location milta hai, isMock flag rehta hai.
+# Sensors/camera/modem HAL hi nahi hai ReDroid me — props/settings se aage nahi.
+REAL_DRIFT_STARTED = set()
+
+def battery_cmds(p):
+    lvl = max(1, min(100, int(p.get("battery_level", 73))))
+    chg = bool(p.get("charging", True))
+    status = 5 if lvl >= 100 else (2 if chg else 3)  # full/charging/discharging
+    temp = random.randint(288, 318)  # 28.8-31.8 C
+    counter = int(lvl * 43500)  # ~4350mAh Pixel 7, uAh approx
+    return (f"dumpsys battery set present 1; dumpsys battery set level {lvl}; "
+            f"dumpsys battery set ac {1 if chg else 0}; dumpsys battery set usb 0; "
+            f"dumpsys battery set wireless 0; dumpsys battery set status {status}; "
+            f"dumpsys battery set temp {temp}; dumpsys battery set counter {counter}")
+
+def apply_real(inst):
+    p = ensure_identity(inst)
+    lat, lon = p.get("lat", 28.6139), p.get("lon", 77.2090)
+    cmds = [
+        battery_cmds(p),
+        # display / sound / input — real phone jaisi values
+        f"settings put system screen_brightness {int(p.get('brightness',160))}",
+        "settings put system screen_brightness_mode 0",
+        "settings put system font_scale 1.0",
+        "settings put system time_12_24 12",
+        "settings put system date_format dd/MM/yyyy",
+        "settings put system accelerometer_rotation 1",
+        "settings put system volume_ring_speaker 5",
+        "settings put system volume_notification_speaker 5",
+        "settings put system volume_alarm_speaker 6",
+        f"cmd media_session volume --stream 3 --set {int(p.get('volume',10))}",
+        "cmd media_session volume --stream 2 --set 5",
+        "cmd media_session volume --stream 5 --set 5",
+        "cmd media_session volume --stream 4 --set 6",
+        # radios / network / carrier
+        "settings put global airplane_mode_on 0",
+        "settings put global mobile_data 1",
+        "settings put global data_roaming 0",
+        "settings put global wifi_on 1",
+        "settings put global bluetooth_on 0",  # BT HAL sim hai, on karne se crash loop
+        "settings put global nfc_on 1",
+        "settings put global preferred_network_mode 33",
+        f"settings put secure bluetooth_address {p['bt_mac']}",
+        "settings put global bluetooth_name 'Pixel 7'",
+        "settings put global device_name 'Pixel 7'",
+        f"setprop gsm.operator.alpha {p.get('carrier','Jio')}",
+        f"setprop gsm.sim.operator.alpha {p.get('carrier','Jio')}",
+        f"setprop gsm.operator.numeric {p.get('carrier_code','405863')}",
+        f"setprop gsm.sim.operator.numeric {p.get('carrier_code','405863')}",
+        "setprop gsm.network.type LTE",
+        "setprop gsm.data.network.type LTE",
+        "setprop gsm.sim.state READY",
+        "setprop gsm.current.phone-type 1",
+        # location on + GPS test provider (Delhi default, profile me badal sakte ho)
+        "settings put secure location_mode 3",
+        "cmd location set-location-enabled true",
+        "appops set --uid 2000 android:mock_location allow",
+        "settings put secure mock_location 1",
+        "cmd location providers add-test-provider gps --requiresSatellite --supportsAltitude --supportsSpeed --supportsBearing --powerRequirement 3",
+        "cmd location providers add-test-provider network --requiresNetwork --supportsAltitude --powerRequirement 2",
+        "cmd location providers set-test-provider-enabled gps true",
+        "cmd location providers set-test-provider-enabled network true",
+        f"cmd location providers set-test-provider-location gps --location {lat},{lon} --accuracy 8",
+        f"cmd location providers set-test-provider-location network --location {lat},{lon} --accuracy 25",
+        # misc real settings
+        "settings put global development_settings_enabled 1",  # 0 karne se adbd band ho jata hai
+        "settings put global adb_enabled 1",
+        "settings put secure install_non_market_apps 0",
+        "settings put global auto_time 1",
+        "settings put global auto_time_zone 0",
+        "settings put system screen_off_timeout 2147483647",
+        "settings put global stay_on_while_plugged_in 3",
+        "settings put secure screensaver_enabled 0",
+        "settings put global heads_up_notifications_enabled 1",
+    ]
+    adb_shell(inst, "; ".join(cmds), timeout=30)
+    start_battery_drift(inst)
+    return ("Real mode ON: battery present/charging level live drift, GPS location, "
+            "Jio LTE carrier props, WiFi/BT on + BT MAC, brightness/volume, "
+            "timezone/locale/device name — restart par bhi apply hoga")
+
+def start_battery_drift(inst):
+    if inst["id"] in REAL_DRIFT_STARTED: return
+    REAL_DRIFT_STARTED.add(inst["id"])
+    def loop():
+        while True:
+            time.sleep(90)
+            try:
+                p = inst.get("profile", {})
+                if not p.get("real"): continue
+                lvl = int(p.get("battery_level", 73)); chg = bool(p.get("charging", True))
+                # charging: +1 har ~90s; full par discharge shuru; low par charge
+                if chg:
+                    lvl += 1
+                    if lvl >= 100: lvl = 100; chg = False
+                else:
+                    lvl -= 1
+                    if lvl <= 18: chg = True
+                p["battery_level"] = lvl; p["charging"] = chg
+                with LOCK: save_state(STATE_DATA)
+                rc, out, _ = adb_shell(inst, "getprop sys.boot_completed", timeout=6)
+                if out.decode(errors="ignore").strip() == "1":
+                    # GPS ko halka sa hilao taaki location zinda lage (~10m)
+                    lat = p.get("lat", 28.6139) + random.uniform(-0.00008, 0.00008)
+                    lon = p.get("lon", 77.2090) + random.uniform(-0.00008, 0.00008)
+                    adb_shell(inst, battery_cmds(p) +
+                        f"; cmd location providers set-test-provider-location gps --location {lat:.6f},{lon:.6f} --accuracy {random.randint(5,14)}",
+                        timeout=15)
+            except Exception:
+                pass
+    threading.Thread(target=loop, daemon=True).start()
+
+def real_apply(inst):
+    """Real mode full: props (deep) + restart + runtime real settings."""
+    p = ensure_identity(inst)
+    p["real"] = True
+    with LOCK: save_state(STATE_DATA)
+    if backend_for(inst) == "emulator":
+        apply_runtime(inst)
+        return apply_real(inst)
+    msg = deep_apply(inst)  # props + restart + apply_runtime (real included)
+    return msg + " | " + apply_real(inst)
+
+def wait_boot(inst, timeout_s=300):
     t0 = time.time()
     while time.time() - t0 < timeout_s:
         rc, out, _ = adb_shell(inst, "getprop sys.boot_completed", timeout=6)
         if out.decode(errors="ignore").strip() == "1": return True
+        # adbd kabhi auto-start nahi hota (usb config badalne par) — docker se jagao.
+        # Sirf docker-boot dekh kar return mat karo: runtime settings ADB se
+        # lagti hain, isliye ADB par boot=1 milna hi asal ready hai.
+        run([*DOCKER, "exec", inst["container"], "sh", "-c",
+            "setprop service.adb.tcp.port 5555; start adbd"], timeout=10)
         time.sleep(3)
     return False
 
@@ -549,21 +748,45 @@ class H(BaseHTTPRequestHandler):
             if not inst: return self.send_json({"error": "not found"}, 404)
             want_jpg = m.group(2) == "jpg"
             now = time.time(); cached = screen_cache.get(inst["id"])
-            if cached and now - cached[0] < 0.4 and q.get('fresh',[''])[0] != '1':
-                png = cached[1]
+            fresh = q.get('fresh', [''])[0] == '1'
+            if cached and now - cached[0] < (0.25 if fresh else 0.6):
+                data, ctype = cached[1], cached[2]
+                if not want_jpg and ctype != "image/png":
+                    data = None
             else:
-                rc, png, err = adb(inst, "exec-out", "screencap", "-p", timeout=15)
-                if rc != 0 or len(png) < 1000: return self.send_json({"error": "screen unavailable"}, 503)
-                screen_cache[inst["id"]] = (now, png)
-            data, ctype = png, "image/png"
-            if want_jpg:
-                try:
-                    pr = subprocess.run(["ffmpeg", "-v", "error", "-i", "pipe:0",
-                        "-vf", "scale=540:-1", "-q:v", "6", "-f", "image2", "pipe:1"],
-                        input=png, capture_output=True, timeout=10)
-                    if pr.returncode == 0 and len(pr.stdout) > 1000:
-                        data, ctype = pr.stdout, "image/jpeg"
-                except Exception: pass
+                data = None
+            if data is None:
+                if want_jpg:
+                    # raw screencap (no PNG encode on device) -> ffmpeg jpeg: much faster
+                    rc, raw, err = adb(inst, "exec-out", "screencap", timeout=15)
+                    data = None
+                    if rc == 0 and len(raw) > 100000:
+                        import struct
+                        w, h = struct.unpack("<II", raw[:8])
+                        if 0 < w <= 4096 and 0 < h <= 8192 and len(raw) >= 16 + w * h * 4:
+                            try:
+                                pr = subprocess.run(["ffmpeg", "-v", "error", "-f", "rawvideo",
+                                    "-pix_fmt", "rgba", "-s", f"{w}x{h}", "-i", "pipe:0",
+                                    "-vf", "scale=540:-1", "-q:v", "5", "-f", "image2", "pipe:1"],
+                                    input=raw[16:16 + w * h * 4], capture_output=True, timeout=10)
+                                if pr.returncode == 0 and len(pr.stdout) > 1000:
+                                    data = pr.stdout
+                            except Exception: pass
+                    if data is None:  # fallback PNG path
+                        rc, png, err = adb(inst, "exec-out", "screencap", "-p", timeout=15)
+                        if rc != 0 or len(png) < 1000: return self.send_json({"error": "screen unavailable"}, 503)
+                        try:
+                            pr = subprocess.run(["ffmpeg", "-v", "error", "-i", "pipe:0",
+                                "-vf", "scale=540:-1", "-q:v", "5", "-f", "image2", "pipe:1"],
+                                input=png, capture_output=True, timeout=10)
+                            data = pr.stdout if pr.returncode == 0 and len(pr.stdout) > 1000 else png
+                        except Exception: data = png
+                    ctype = "image/jpeg" if data[:2] == b"\xff\xd8" else "image/png"
+                else:
+                    rc, png, err = adb(inst, "exec-out", "screencap", "-p", timeout=15)
+                    if rc != 0 or len(png) < 1000: return self.send_json({"error": "screen unavailable"}, 503)
+                    data, ctype = png, "image/png"
+                screen_cache[inst["id"]] = (now, data, ctype)
             self.send_response(200); self.send_header("Content-Type", ctype)
             self.send_header("Cache-Control", "no-store"); self.send_header("Content-Length", str(len(data)))
             self.end_headers(); self.wfile.write(data); return
@@ -607,7 +830,7 @@ class H(BaseHTTPRequestHandler):
             with ThreadPoolExecutor(5) as ex: results = list(ex.map(inst_one, targets))
             os.unlink(path)
             return self.send_json({"ok": True, "results": results})
-        m = re.match(r"/api/instances/(\d+)/(start|stop|restart|delete|profile|proxy|root)$", u.path)
+        m = re.match(r"/api/instances/(\d+)/(start|stop|restart|delete|profile|proxy|root|real)$", u.path)
         if m:
             inst = find(int(m.group(1))); act = m.group(2)
             if not inst: return self.send_json({"error": "not found"}, 404)
@@ -646,6 +869,8 @@ class H(BaseHTTPRequestHandler):
                     save_state(STATE_DATA)
             elif act == "profile":
                 return self.send_json({"ok": True, "message": apply_profile(inst, b)})
+            elif act == "real":
+                return self.send_json({"ok": True, "message": real_apply(inst)})
             elif act == "proxy":
                 return self.send_json({"ok": True, "message": apply_proxy(inst, b)})
             elif act == "root":
@@ -658,5 +883,9 @@ class H(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     os.makedirs(BASE, exist_ok=True)
+    for _inst in STATE_DATA.get("instances", []):
+        if _inst.get("profile", {}).get("real"):
+            start_battery_drift(_inst)
+            threading.Thread(target=lambda i=_inst: wait_boot(i) and apply_runtime(i), daemon=True).start()
     print(f"phones dashboard on {BIND}:{PORT}", flush=True)
     ThreadingHTTPServer((BIND, PORT), H).serve_forever()

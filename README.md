@@ -90,6 +90,33 @@ real-device profile and restarts the phone:
 In short: identity looks like a real Pixel 7 to normal apps and casual
 checks; it will not pass hardware attestation. No emulator does.
 
+## Real mode (battery / GPS / carrier / settings)
+
+Dashboard → phone → **Real mode**. Everything below is applied live and
+re-applied after every restart (persisted in `state.json` profile):
+
+- **Battery**: present, charging (AC), level with live drift (+1 per ~90 s
+  while charging, discharge after 100, recharge at 18), temperature
+  28.8–31.8 °C jitter, charge counter for a ~4350 mAh cell. Health/voltage
+  cannot be set on this build (`dumpsys battery set` rejects them).
+- **GPS location**: test provider at profile lat/lon (default New Delhi
+  28.6139, 77.2090), accuracy 5–14 m, position jitters ~10 m on drift.
+  Apps see a real fix; the `mock` flag is visible to deep checks.
+- **Carrier/network**: Jio (405863) operator + SIM props, LTE network type,
+  mobile data on, preferred network mode, Wi-Fi on, Bluetooth name/MAC
+  (Bluetooth radio stays off — the simulated HAL crash-loops when on),
+  NFC on, airplane mode off.
+- **Display/sound**: brightness 160 manual, volume music 10/15, ring/
+  notification/alarm volumes, font scale 1.0, 12-hour clock, dd/MM/yyyy.
+- **Build props**: verified-boot green/locked, warranty bit 0, OEM unlock
+  off, ringtone/notification/alarm names, sensor/camera feature props.
+  Do NOT set `ro.hardware.egl=mali` (no Mali lib — SurfaceFlinger
+  crash-loops; real driver here is `angle`/`pastel`), do NOT set
+  `persist.sys.usb.config=mtp,adb` (adbd never auto-starts; use `adb`),
+  and keep `ro.adb.secure=0`/`ro.debuggable=1` or ADB goes unauthorized.
+- **Still not real**: sensors list is empty, camera count 0, no modem/IMEI,
+  signal strength null — no HAL exists for these in ReDroid.
+
 ## Speed tuning included
 
 - Animation scales set to 0 (window/transition/animator)

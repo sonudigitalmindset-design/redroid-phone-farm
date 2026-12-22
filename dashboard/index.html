@@ -76,6 +76,7 @@ main{padding:16px;max-width:1500px;margin:auto}
 <button onclick="shot()">Download screenshot</button>
 <button onclick="openProfile()">Device modification (model / brand / Android ID)</button>
 <button onclick="deepProfile()">Deep real device: Pixel 7 (fingerprint/serial/MAC/timezone)</button>
+<button onclick="realMode()">Real mode: battery/GPS/carrier/WiFi/BT/brightness/volume (live)</button>
 <button onclick="openProxy()">Proxy (HTTP / SOCKS5)</button>
 <button class="danger" onclick="delPhone()">Delete phone</button>
 <p class="muted">Mouse click = tap. Mouse drag = swipe. Mouse wheel = scroll. If broadcast phones are ticked, tap/swipe goes to all ticked phones too.</p>
@@ -158,6 +159,7 @@ function openProfile(){const p=phones.find(x=>x.id===current),pr=p.profile||{};
  $('pDevice').value=pr.device||'';$('pName').value=pr.name||'';$('pFp').value=pr.fingerprint||'';$('pAid').value='';
  $('profM').classList.add('on')}
 async function deepProfile(){if(!confirm('Deep Pixel 7 identity apply hoga, phone restart hoga. Continue?'))return;toast('Deep identity apply ho raha hai...');try{const d=await api(`/instances/${current}/profile`,{preset:'pixel7',deep:true});toast(d.message);load()}catch(e){toast(e.message)}}
+async function realMode(){if(!confirm('Real mode apply hoga (battery/GPS/carrier/settings), phone restart hoga. Continue?'))return;toast('Real mode apply ho raha hai...');try{const d=await api(`/instances/${current}/real`,{});toast(d.message);load()}catch(e){toast(e.message)}}
 async function saveProfile(){let aid=val('pAid');if(aid==='new')aid=[...crypto.getRandomValues(new Uint8Array(8))].map(b=>b.toString(16).padStart(2,'0')).join('');
  try{const d=await api(`/instances/${current}/profile`,{model:val('pModel'),brand:val('pBrand'),manufacturer:val('pMan'),device:val('pDevice'),name:val('pName'),fingerprint:val('pFp'),android_id:aid});
  toast(d.message);closeM('profM');await api(`/instances/${current}/restart`,{});toast('Restarting with new identity…')}catch(e){toast(e.message)}}
