@@ -9,7 +9,16 @@ identity profile.
 
 ```bash
 unzip redroid-phone-farm.zip && cd redroid-phone-farm
-sudo bash install.sh 10 'MyStrongToken@123'   # max phones + dashboard token
+sudo bash install.sh
+```
+
+Install time par script puchega — kitne phone, har phone ko kitne CPU core
+(`PHONES_CPUS`), kitni RAM GB me (`PHONES_MEM`). Enter = default
+(10 phone / 2 core / 5 GB). Bina prompt chalana ho to args ya env do:
+
+```bash
+sudo bash install.sh 10 'MyStrongToken@123' 2 4   # phones token cores ramGB
+PHONES_MAX=3 PHONES_CPUS=2 PHONES_MEM=4 PHONES_NONINTERACTIVE=1 sudo -E bash install.sh
 ```
 
 Then open `http://<server-ip>:3400/` (or `/phones/` if you add the nginx

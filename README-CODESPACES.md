@@ -35,6 +35,9 @@ GApps + deep Pixel 7 identity + root).
    ```bash
    bash codespace-start.sh
    ```
+   Start time par puchega: kitne phone, kitne CPU core, kitni RAM GB me
+   (Enter = default 1 / 2 / 4). Env `PHONES_MAX`/`PHONES_CPUS`/`PHONES_MEM`
+   set ho ya `PHONES_NONINTERACTIVE=1` ho to prompt nahi aayega.
    It reports kernel/docker/binder status, starts the phone **only if
    binder exists**, and starts the dashboard on port 8080.
 5. Open the **Ports** tab → port **8080** → globe icon. That's the
